@@ -17,6 +17,8 @@
  */
 package querqy.rewriter.regexreplace;
 
+import querqy.regex.RegexLimits;
+import querqy.regex.RegexLimits.Limit;
 import querqy.rewrite.QueryRewriter;
 import querqy.rewrite.RewriterFactory;
 import querqy.rewrite.SearchEngineRequestAdapter;
@@ -30,10 +32,38 @@ public class RegexReplaceRewriterFactory extends RewriterFactory {
 
     public RegexReplaceRewriterFactory(final String rewriterId, final InputStreamReader reader,
                                        final boolean ignoreCase) throws IOException {
+        this(rewriterId, reader, ignoreCase, RegexLimits.DEFAULTS);
+    }
+
+    /**
+     * @param rewriterId The rewriter ID
+     * @param reader The rules
+     * @param ignoreCase Whether to match case-insensitively
+     * @param limits The resource limits. Search engine integrations should take them from their own settings, not
+     *               from the rewriter configuration.
+     * @throws IOException if a rule is invalid, including rules that exceed one of the limits
+     */
+    public RegexReplaceRewriterFactory(final String rewriterId, final InputStreamReader reader,
+                                       final boolean ignoreCase, final RegexLimits limits) throws IOException {
         super(rewriterId);
 
-        this.replacing = new RegexReplaceRewriterRulesParser(reader, ignoreCase).parserConfig();
+        this.replacing = new RegexReplaceRewriterRulesParser(reader, ignoreCase, limits).parserConfig();
 
+    }
+
+    /**
+     * @return The number of times a limit was hit while matching queries, over all limits
+     */
+    public long getLimitHitCount() {
+        return replacing.getLimitHitCount();
+    }
+
+    /**
+     * @param limit The limit
+     * @return The number of times the given limit was hit while matching queries
+     */
+    public long getLimitHitCount(final Limit limit) {
+        return replacing.getLimitHitCount(limit);
     }
 
     @Override

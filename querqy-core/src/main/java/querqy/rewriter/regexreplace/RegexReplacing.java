@@ -20,20 +20,27 @@ package querqy.rewriter.regexreplace;
 import querqy.LowerCaseCharSequence;
 import querqy.regex.MatchResult;
 import querqy.regex.MatchResult.GroupMatch;
+import querqy.regex.MatchBudget;
+import querqy.regex.RegexLimitExceededException;
+import querqy.regex.RegexLimits;
+import querqy.regex.RegexLimits.Limit;
 import querqy.regex.RegexMap;
 import querqy.rewrite.logging.ActionLog;
 import querqy.rewrite.logging.InstructionLog;
 import querqy.rewrite.logging.MatchLog;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.LongAdder;
 
 public class RegexReplacing {
 
@@ -74,28 +81,44 @@ public class RegexReplacing {
     public record ReplacementResult(CharSequence input, String replacement) {};
 
     /**
-     * Caps how deeply {@link #replace(CharSequence)} may recurse into the prefix/suffix
-     * surrounding a match. Without this, a query containing many regex-matchable segments
-     * could recurse until the thread's stack overflows. No legitimate query comes anywhere
-     * near this many replaceable segments.
+     * The limits. Among them:
+     * <ul>
+     *     <li>{@link RegexLimits#maxReplacementDepth()} caps how deeply {@link #replace(CharSequence)} may recurse
+     *     into the prefix/suffix surrounding a match. Without this, a query containing many regex-matchable
+     *     segments could recurse until the thread's stack overflows. No legitimate query comes anywhere near this
+     *     many replaceable segments.</li>
+     *     <li>{@link RegexLimits#maxMatchSpanTokens()} caps how many whitespace-separated tokens a single pattern
+     *     match may span when searching for matches anywhere in the input (see
+     *     {@link #findAllMatches(CharSequence, MatchBudget, LimitHits)}). No realistic regexreplace rule needs to
+     *     match more than this many consecutive tokens.</li>
+     * </ul>
      */
-    private static final int MAX_REPLACEMENT_DEPTH = 256;
-
-    /**
-     * Caps how many whitespace-separated tokens a single pattern match may span when searching
-     * for matches anywhere in the input (see {@link #findAllMatches(CharSequence)}). No realistic
-     * regexreplace rule needs to match more than this many consecutive tokens.
-     */
-    private static final int MAX_MATCH_SPAN_TOKENS = 32;
-
-    private final RegexMap<Replacement> regexMap = new RegexMap<>();
+    private final RegexLimits limits;
+    private final RegexMap<Replacement> regexMap;
     private final boolean ignoreCase;
     private final List<ActionLog> actionLogs;
+    private final EnumMap<Limit, LongAdder> limitHitCounts = new EnumMap<>(Limit.class);
     private int addCount = 0;
 
     public RegexReplacing(final boolean ignoreCase, final List<ActionLog> actionLogs) {
+        this(ignoreCase, actionLogs, RegexLimits.DEFAULTS);
+    }
+
+    /**
+     * @param ignoreCase Whether to match case-insensitively
+     * @param actionLogs If not null, {@link #replace(CharSequence)} adds info logging entries to this list. Prefer
+     *                   {@link #replace(CharSequence, List)} with a list per call, as this list is shared by all
+     *                   calls.
+     * @param limits The resource limits
+     */
+    public RegexReplacing(final boolean ignoreCase, final List<ActionLog> actionLogs, final RegexLimits limits) {
         this.ignoreCase = ignoreCase;
         this.actionLogs = actionLogs;
+        this.limits = limits;
+        this.regexMap = new RegexMap<>(limits);
+        for (final Limit limit: Limit.values()) {
+            limitHitCounts.put(limit, new LongAdder());
+        }
     }
 
     public RegexReplacing() {
@@ -108,9 +131,96 @@ public class RegexReplacing {
     }
 
     public Optional<ReplacementResult> replace(final CharSequence input) {
+        return replace(input, actionLogs);
+    }
+
+    /**
+     * Applies the best matching replacements to the input.
+     * <p>
+     * Matching is bounded by the {@link RegexLimits}. If a limit is hit and {@link RegexLimits#onLimit()} is
+     * {@link RegexLimits.OnLimit#SKIP}, the hit is counted and logged, and no replacement is applied, except that
+     * a candidate longer than {@link RegexLimits#maxCandidateLength()} is just not matched. Under
+     * {@link RegexLimits.OnLimit#FAIL}, a {@link RegexLimitExceededException} is thrown.
+     * </p>
+     *
+     * @param input The input
+     * @param actionLogs Info logging entries are added to this list. Can be null.
+     * @return The result, or empty if no replacement was applied
+     * @throws RegexLimitExceededException if a limit was hit and {@link RegexLimits#onLimit()} is
+     *                                     {@link RegexLimits.OnLimit#FAIL}
+     */
+    public Optional<ReplacementResult> replace(final CharSequence input, final List<ActionLog> actionLogs) {
         final CharSequence inputSeq = ignoreCase ? new LowerCaseCharSequence(input) : input;
-        final List<PositionedMatch> sortedMatches = computeSortedMatches(inputSeq);
-        return replace(inputSeq, 0, 0, sortedMatches);
+        final LimitHits limitHits = new LimitHits(actionLogs);
+        final List<PositionedMatch> sortedMatches;
+        try {
+            sortedMatches = computeSortedMatches(inputSeq, new MatchBudget(limits), limitHits);
+        } catch (final RegexLimitExceededException e) {
+            limitHits.record(e.getLimit());
+            if (limits.onLimit() == RegexLimits.OnLimit.FAIL) {
+                throw e;
+            }
+            return Optional.empty();
+        }
+        return replace(inputSeq, 0, 0, sortedMatches, actionLogs);
+    }
+
+    /**
+     * @return The number of times a limit was hit while matching, over all limits
+     */
+    public long getLimitHitCount() {
+        long sum = 0L;
+        for (final LongAdder adder: limitHitCounts.values()) {
+            sum += adder.sum();
+        }
+        return sum;
+    }
+
+    /**
+     * @param limit The limit
+     * @return The number of times the given limit was hit while matching
+     */
+    public long getLimitHitCount(final Limit limit) {
+        return limitHitCounts.get(limit).sum();
+    }
+
+    public RegexLimits getLimits() {
+        return limits;
+    }
+
+    /**
+     * Records limit hits for one {@link #replace(CharSequence, List)} call, at most once per limit.
+     */
+    private final class LimitHits {
+
+        private final List<ActionLog> actionLogs;
+        private final EnumMap<Limit, Boolean> recorded = new EnumMap<>(Limit.class);
+
+        LimitHits(final List<ActionLog> actionLogs) {
+            this.actionLogs = actionLogs;
+        }
+
+        void record(final Limit limit) {
+            if (recorded.put(limit, Boolean.TRUE) != null) {
+                return;
+            }
+            limitHitCounts.get(limit).increment();
+            if (actionLogs != null) {
+                final long value = limits.valueOf(limit);
+                actionLogs.add(
+                        ActionLog.builder()
+                                .message(String.format("regex_replace limit exceeded: %s=%d",
+                                        limit.getSettingName(), value))
+                                .instructions(List.of(
+                                        InstructionLog.builder()
+                                                .type("limit_exceeded")
+                                                .value(limit.getSettingName())
+                                                .build()
+                                ))
+                                .build()
+                );
+            }
+        }
     }
 
     /**
@@ -122,8 +232,9 @@ public class RegexReplacing {
      * (via {@link #matchesInWindow(List, int, int)}) instead of re-scanning its own substring.
      */
     private Optional<ReplacementResult> replace(final CharSequence input, final int depth, final int originOffset,
-                                                final List<PositionedMatch> sortedMatches) {
-        if (depth >= MAX_REPLACEMENT_DEPTH) {
+                                                final List<PositionedMatch> sortedMatches,
+                                                final List<ActionLog> actionLogs) {
+        if (depth >= limits.maxReplacementDepth()) {
             return Optional.empty();
         }
 
@@ -133,7 +244,7 @@ public class RegexReplacing {
         }
 
         return Optional.of(applyReplacement(Collections.min(all, WEIGHT_COMPARATOR), input, depth, originOffset,
-                sortedMatches));
+                sortedMatches, actionLogs));
 
     }
 
@@ -142,26 +253,49 @@ public class RegexReplacing {
      * on both ends.
      * <p>
      * Patterns are registered as plain (unwrapped) regexes (see {@link #put(String, String)}), so
-     * {@link RegexMap#getAll(CharSequence)} only reports a match when a pattern consumes a
-     * candidate {@code CharSequence} <em>exactly</em>. To find matches anywhere in a longer input,
-     * this tokenizes the input once and tries each pattern against growing, token-aligned
-     * candidate substrings: for every token start position, it tries the substring ending at each
-     * subsequent token boundary (up to {@link #MAX_MATCH_SPAN_TOKENS} tokens ahead), keeping
-     * whatever matches. Positions in the resulting {@link MatchResult}s are shifted back to be
-     * relative to the original {@code input}.
+     * {@link RegexMap} only reports a match when a pattern consumes a candidate {@code CharSequence}
+     * <em>exactly</em>. To find matches anywhere in a longer input, this tokenizes the input once and tries each
+     * pattern against growing, token-aligned candidate substrings: for every token start position, it tries the
+     * substring ending at each subsequent token boundary (up to {@link RegexLimits#maxMatchSpanTokens()} tokens
+     * ahead), keeping whatever matches. All candidates from one start position share their prefix, so they are
+     * matched in a single pass ({@link RegexMap#getAllPrefixes(CharSequence, int[], MatchBudget)}). Positions in
+     * the resulting {@link MatchResult}s are shifted back to be relative to the original {@code input}.
+     * <p>
+     * Candidates longer than {@link RegexLimits#maxCandidateLength()} are not matched. This is recorded as a limit
+     * hit, and under {@link RegexLimits.OnLimit#FAIL} it throws.
+     * </p>
      */
-    private Set<MatchResult<Replacement>> findAllMatches(final CharSequence input) {
+    private Set<MatchResult<Replacement>> findAllMatches(final CharSequence input, final MatchBudget budget,
+                                                         final LimitHits limitHits) {
         final List<int[]> tokens = tokenize(input);
         final Set<MatchResult<Replacement>> results = new HashSet<>();
+        final int[] ends = new int[limits.maxMatchSpanTokens()];
 
         for (int startIdx = 0; startIdx < tokens.size(); startIdx++) {
             final int startOffset = tokens.get(startIdx)[0];
-            final int maxEndIdx = Math.min(tokens.size(), startIdx + MAX_MATCH_SPAN_TOKENS);
+            final int maxEndIdx = Math.min(tokens.size(), startIdx + limits.maxMatchSpanTokens());
 
+            int endCount = 0;
             for (int endIdx = startIdx; endIdx < maxEndIdx; endIdx++) {
-                final int endOffset = tokens.get(endIdx)[1];
-                final CharSequence candidate = input.subSequence(startOffset, endOffset);
-                for (final MatchResult<Replacement> matchResult : regexMap.getAll(candidate)) {
+                final int candidateLength = tokens.get(endIdx)[1] - startOffset;
+                if (candidateLength > limits.maxCandidateLength()) {
+                    if (limits.onLimit() == RegexLimits.OnLimit.FAIL) {
+                        throw new RegexLimitExceededException(Limit.MAX_CANDIDATE_LENGTH,
+                                limits.maxCandidateLength());
+                    }
+                    limitHits.record(Limit.MAX_CANDIDATE_LENGTH);
+                    break; // longer candidates from this start can only be longer
+                }
+                ends[endCount++] = candidateLength;
+            }
+            if (endCount == 0) {
+                continue;
+            }
+
+            final CharSequence window = input.subSequence(startOffset, startOffset + ends[endCount - 1]);
+            for (final Set<MatchResult<Replacement>> matches : regexMap.getAllPrefixes(window,
+                    Arrays.copyOf(ends, endCount), budget)) {
+                for (final MatchResult<Replacement> matchResult : matches) {
                     results.add(shiftPositions(matchResult, startOffset));
                 }
             }
@@ -208,7 +342,7 @@ public class RegexReplacing {
     }
 
     /**
-     * A match found by {@link #findAllMatches(CharSequence)}, indexed by its overall [start, end)
+     * A match found by {@link #findAllMatches(CharSequence, MatchBudget, LimitHits)}, indexed by its overall [start, end)
      * span (the pattern's own outer wrapping group - raw group 1, before
      * {@link #adjustGroupIndexes(Map)} is applied) so it can be located by position without
      * re-matching.
@@ -218,10 +352,11 @@ public class RegexReplacing {
     /**
      * Computes every match in {@code input} once and indexes it by position, sorted by start, so
      * that {@link #matchesInWindow(List, int, int)} can look up matches for any sub-range of
-     * {@code input} without re-running {@link #findAllMatches(CharSequence)}.
+     * {@code input} without re-running {@link #findAllMatches(CharSequence, MatchBudget, LimitHits)}.
      */
-    private List<PositionedMatch> computeSortedMatches(final CharSequence input) {
-        final Set<MatchResult<Replacement>> all = findAllMatches(input);
+    private List<PositionedMatch> computeSortedMatches(final CharSequence input, final MatchBudget budget,
+                                                       final LimitHits limitHits) {
+        final Set<MatchResult<Replacement>> all = findAllMatches(input, budget, limitHits);
         final List<PositionedMatch> positioned = new ArrayList<>(all.size());
         for (final MatchResult<Replacement> matchResult : all) {
             final GroupMatch whole = matchResult.groups().get(1);
@@ -291,12 +426,14 @@ public class RegexReplacing {
     }
 
     protected ReplacementResult applyReplacement(final MatchResult<Replacement> matchResult, final CharSequence input) {
-        return applyReplacement(matchResult, input, 0, 0, computeSortedMatches(input));
+        return applyReplacement(matchResult, input, 0, 0,
+                computeSortedMatches(input, MatchBudget.unlimited(), new LimitHits(actionLogs)), actionLogs);
     }
 
     private ReplacementResult applyReplacement(final MatchResult<Replacement> matchResult, final CharSequence input,
                                                final int depth, final int originOffset,
-                                               final List<PositionedMatch> sortedMatches) {
+                                               final List<PositionedMatch> sortedMatches,
+                                               final List<ActionLog> actionLogs) {
         final Map<Integer, GroupMatch> groups = adjustGroupIndexes(matchResult.groups());
         final String replacement = matchResult.value().apply(groups);
         final GroupMatch groupMatch = groups.get(0);
@@ -311,7 +448,7 @@ public class RegexReplacing {
             final int prefixOriginOffset = originOffset + countLeadingWhitespace(rawPrefix);
             prefix = rawPrefix.trim();
             if (!prefix.isEmpty()) {
-                prefix = replace(prefix, depth + 1, prefixOriginOffset, sortedMatches)
+                prefix = replace(prefix, depth + 1, prefixOriginOffset, sortedMatches, actionLogs)
                         .map(replacementResult -> replacementResult.replacement).orElse(prefix).trim();
             }
         } else {
@@ -323,7 +460,7 @@ public class RegexReplacing {
         int matchEnd = matchStart + match.length() + 1; // incorporate whitespace
         if (matchEnd < input.length()) {
             String suffix = inputString.substring(matchEnd);
-            result += " " + replace(suffix, depth + 1, originOffset + matchEnd, sortedMatches)
+            result += " " + replace(suffix, depth + 1, originOffset + matchEnd, sortedMatches, actionLogs)
                     .map(replacementResult -> replacementResult.replacement).orElse(suffix);
         }
 

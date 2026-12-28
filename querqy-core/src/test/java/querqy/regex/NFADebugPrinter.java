@@ -115,6 +115,13 @@ public class NFADebugPrinter {
         System.out.println("====================");
     }
 
+    /**
+     * @return The number of states reachable from the start state, including the start state
+     */
+    public static <T> int countReachable(final NFAState<T> start) {
+        return assignIds(start).size();
+    }
+
     private static <T> Map<NFAState<T>, Integer> assignIds(NFAState<T> start) {
 
         Map<NFAState<T>, Integer> ids = new LinkedHashMap<>();
