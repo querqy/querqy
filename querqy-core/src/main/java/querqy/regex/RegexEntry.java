@@ -17,4 +17,11 @@
  */
 package querqy.regex;
 
-public record RegexEntry<T>(T value, int groupCount) {}
+/**
+ * The value of a pattern in a {@link RegexMap}, attached to the pattern's accepting NFA states.
+ *
+ * @param value The value
+ * @param groupCount The number of capture groups of the pattern
+ * @param ruleId Identifies the pattern within its {@link RegexMap}. Patterns may share a value.
+ */
+public record RegexEntry<T>(T value, int groupCount, int ruleId) {}

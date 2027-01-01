@@ -17,7 +17,6 @@
  */
 package querqy.regex;
 
-import querqy.regex.ActiveState.SuffixActiveState;
 import querqy.regex.MatchResult.GroupMatch;
 import querqy.regex.NFAState.GroupEnd;
 import querqy.regex.NFAState.GroupStart;
@@ -41,16 +40,6 @@ public class NFAMatcher<T> {
 
         while (!stack.isEmpty()) {
             final ActiveState<T> cur = stack.pop();
-            final NFAState.SuffixTransition<T> suffixTransition;
-            final int groupDelta;
-            if (cur instanceof SuffixActiveState<T> suffixActiveState) {
-                suffixTransition = suffixActiveState.suffixTransition;
-                groupDelta = suffixTransition.groupsBeforeSuffix();
-            } else {
-                suffixTransition = null;
-                groupDelta = 0;
-            }
-
             final NFAState<T> s = cur.state;
 
             for (final NFAState<T> next : s.epsilonTransitions) {
@@ -60,14 +49,13 @@ public class NFAMatcher<T> {
 
                 // THEN apply group markers of *next*
                 for (final GroupStart gs : next.groupStarts) {
-                    cap.start.put(gs.group() + groupDelta, position);
+                    cap.start.put(gs.group(), position);
                 }
                 for (final GroupEnd ge : next.groupEnds) {
-                    cap.end.put(ge.group() + groupDelta, position);
+                    cap.end.put(ge.group(), position);
                 }
 
-                final ActiveState<T> ns = groupDelta > 0
-                        ? new SuffixActiveState<>(next, cap, suffixTransition) : new ActiveState<>(next, cap);
+                final ActiveState<T> ns = new ActiveState<>(next, cap);
 
                 budget.charge();
                 if (closure.add(ns)) {
@@ -77,26 +65,6 @@ public class NFAMatcher<T> {
             }
 
 
-            for (final NFAState.SuffixTransition<T> sTransition: s.getSuffixTransitions()) {
-                // copy FIRST
-                CaptureEvents cap = cur.captures.copy();
-
-                // THEN apply group markers of *next*
-                for (final GroupStart gs : sTransition.suffix().start().groupStarts) {
-                    cap.start.put(gs.group() + sTransition.groupsBeforeSuffix(), position);
-                }
-                for (final GroupEnd ge : sTransition.suffix().start().groupEnds) {
-                    cap.end.put(ge.group() +  sTransition.groupsBeforeSuffix(), position);
-                }
-
-                final SuffixActiveState<T> ns = new SuffixActiveState<>(sTransition.suffix().start(), cap, sTransition);
-
-                budget.charge();
-                if (closure.add(ns)) {
-                    budget.checkActiveStates(closure.size());
-                    stack.push(ns);
-                }
-            }
 
         }
 
@@ -120,19 +88,10 @@ public class NFAMatcher<T> {
         return result;
     }
 
-    private ActiveState<T> fromCapture(final NFAState<T> state, CaptureEvents cap, final ActiveState<T> source, final int currentPos) {
-        final ActiveState<T> copy;
-        final int groupDelta;
-        if (source instanceof ActiveState.SuffixActiveState<T> suffixActiveState) {
-            copy = new SuffixActiveState<>(state, cap.copy(), suffixActiveState.suffixTransition);
-            groupDelta = suffixActiveState.suffixTransition.groupsBeforeSuffix();
-        } else {
-            copy = new ActiveState<T>(state, cap.copy());
-            groupDelta = 0;
-        }
-
+    private ActiveState<T> fromCapture(final NFAState<T> state, final CaptureEvents cap, final int currentPos) {
+        final ActiveState<T> copy = new ActiveState<T>(state, cap.copy());
         for (final GroupEnd groupEnd: state.groupEnds) {
-            copy.captures.end.put(groupEnd.group() + groupDelta, currentPos + 1);
+            copy.captures.end.put(groupEnd.group(), currentPos + 1);
         }
         return copy;
     }
@@ -213,14 +172,14 @@ public class NFAMatcher<T> {
                     if (literalTargets != null) {
                         for (final NFAState<T> t: literalTargets) {
                             budget.charge();
-                            next.add(fromCapture(t, cap, as, pos));
+                            next.add(fromCapture(t, cap, pos));
                         }
                     }
 
                     for (final CharClassTransition<T> t: s.charClassTransitions) {
                         if (t.predicate().matches(c)) {
                             budget.charge();
-                            next.add(fromCapture(t.target(), cap, as, pos));
+                            next.add(fromCapture(t.target(), cap, pos));
                         }
                     }
 

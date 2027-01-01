@@ -150,14 +150,6 @@ public class RegexCompileLimitsTest {
     }
 
     @Test
-    public void testThatPrefixAndSuffixCountTowardsLimits() {
-        final RegexMap<String> map = new RegexMap<>(RegexLimits.builder().maxStatesPerPattern(100).build());
-        assertLimit(() -> map.put("a", "x", "b{51}", null), Limit.MAX_STATES_PER_PATTERN);
-        assertLimit(() -> map.put("a", "x", null, "b{51}"), Limit.MAX_STATES_PER_PATTERN);
-        assertThat(map.getTotalStates()).isZero();
-    }
-
-    @Test
     public void testThatLowerLimitsRejectWhatDefaultsAccept() {
         new RegexMap<String>().put("a{50}", "x");
         new RegexMap<String>().put("((a))", "x");

@@ -19,7 +19,6 @@ package querqy.regex;
 
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -32,7 +31,6 @@ public final class NFAState<T> {
 
     public record GroupEnd(int group) {}
 
-    public record SuffixTransition<T>(NFASuffix<T> suffix, Set<RegexEntry<T>> accepting, int groupsBeforeSuffix) {}
 
     // TODO: create these collections on demand only?
 
@@ -41,7 +39,6 @@ public final class NFAState<T> {
 
     public final Set<CharClassTransition<T>> charClassTransitions = new HashSet<>();
 
-    private Set<SuffixTransition<T>> suffixTransitions = null;
 
     // group starts / ends. These do not consume input. We're using them to index group matches.
     public final List<GroupStart> groupStarts = new ArrayList<>();
@@ -68,17 +65,6 @@ public final class NFAState<T> {
 
     public void addEpsilon(final NFAState<T> target) {
         epsilonTransitions.add(target);
-    }
-
-    public void addSuffixTransition(final SuffixTransition<T> suffixTransition) {
-        if (suffixTransitions == null) {
-            suffixTransitions = new HashSet<>();
-        }
-        suffixTransitions.add(suffixTransition);
-    }
-
-    public Set<SuffixTransition<T>> getSuffixTransitions() {
-        return suffixTransitions == null ? Collections.emptySet() : suffixTransitions;
     }
 
     public void addGroupStart(final int group) {
