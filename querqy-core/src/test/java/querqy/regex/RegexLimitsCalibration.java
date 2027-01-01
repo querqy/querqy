@@ -53,11 +53,14 @@ public class RegexLimitsCalibration {
             return;
         }
         final Random random = new Random(42);
-        System.out.println("rules | queries | max query len | p50 work | p99 work | max work | max peak active"
-                + " | p99 ms | max ms");
+        System.out.println("rules | head | queries | max query len | p50 work | p99 work | max work"
+                + " | max peak active | p99 ms | max ms");
+        for (final String head : new String[] {".*", "(.*) "})
         for (final int ruleCount : new int[] {100, 1_000, 5_000}) {
-            final RegexMap<String> map = new RegexMap<>(UNLIMITED);
-            final List<String> rules = rules(ruleCount, random);
+            // -Dshare=false measures without sharing leading loops
+            final RegexMap<String> map = new RegexMap<>(UNLIMITED,
+                    Boolean.parseBoolean(System.getProperty("share", "true")));
+            final List<String> rules = rules(ruleCount, head, random);
             for (final String rule : rules) {
                 map.put(rule, rule);
             }
@@ -81,7 +84,8 @@ public class RegexLimitsCalibration {
             }
             Arrays.sort(work);
             Arrays.sort(ms);
-            System.out.printf("%d | %d | %d | %d | %d | %d | %d | %.2f | %.2f%n", ruleCount, queries.size(), maxLen,
+            System.out.printf("%d | %s | %d | %d | %d | %d | %d | %d | %.2f | %.2f%n", ruleCount, head.trim(),
+                    queries.size(), maxLen,
                     work[work.length / 2], work[(int) (work.length * 0.99)], work[work.length - 1], maxPeak,
                     ms[(int) (ms.length * 0.99)], ms[ms.length - 1]);
         }
@@ -154,14 +158,17 @@ public class RegexLimitsCalibration {
         return budget;
     }
 
-    static List<String> rules(final int count, final Random random) {
+    /**
+     * @param head The leading wildcard of the 10% of rules that have one, followed by a word
+     */
+    static List<String> rules(final int count, final String head, final Random random) {
         final List<String> rules = new ArrayList<>(count);
         for (int i = 0; i < count; i++) {
             final String w1 = WORDS[random.nextInt(WORDS.length)] + (i / WORDS.length);
             final String w2 = WORDS[random.nextInt(WORDS.length)];
             rules.add(switch (i % 10) {
                 // about 10% with a leading .*
-                case 0 -> ".*" + w2 + (i / WORDS.length);
+                case 0 -> head + w2 + (i / WORDS.length);
                 case 1, 2 -> w1 + " ?([0-9]{1,2}) ?(pro|max)?";
                 case 3 -> "([0-9]+) ?(gb|tb|" + w2 + ")";
                 case 4 -> w1 + " (" + w2 + "|" + WORDS[random.nextInt(WORDS.length)] + ")s?";

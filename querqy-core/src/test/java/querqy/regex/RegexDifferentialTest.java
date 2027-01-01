@@ -151,7 +151,7 @@ public class RegexDifferentialTest {
         }
     }
 
-    private static void assertGroups(final MatchResult<?> result, final Matcher matcher, final String pattern,
+    static void assertGroups(final MatchResult<?> result, final Matcher matcher, final String pattern,
                                      final String input) {
         final Map<Integer, GroupMatch> groups = result.groups();
         assertThat(groups.get(0).match().toString()).isEqualTo(input);
@@ -248,6 +248,13 @@ public class RegexDifferentialTest {
 
         String pattern() {
             return alternation(0).text;
+        }
+
+        /**
+         * @return A pattern without top-level alternation
+         */
+        String sequence() {
+            return sequence(0).text;
         }
 
         private record Part(String text, boolean nullable) {}

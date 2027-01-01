@@ -19,6 +19,7 @@ package querqy.regex;
 
 
 import java.util.ArrayDeque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -26,6 +27,22 @@ import java.util.Objects;
 import java.util.Queue;
 import java.util.Set;
 
+/**
+ * Maps regular expressions to values and finds all values whose pattern matches an input, in a single pass over
+ * the input.
+ * <p>
+ * All patterns are compiled into one NFA. To keep the number of NFA states that are active at the same time low,
+ * patterns share states where this doesn't change their matches:
+ * </p>
+ * <ul>
+ *     <li>The start states of patterns are merged into one start state where possible, so that an input character
+ *     only reaches the patterns that can start with it.</li>
+ *     <li>A leading {@code .*}, {@code .+}, {@code (.*)} or {@code (.+)} is compiled once and shared by all patterns
+ *     that start with it. The rest of each pattern is attached to the shared loop's exit state, again merging
+ *     start states where possible. Without this, every such pattern would keep its own loop active at every
+ *     position of the input.</li>
+ * </ul>
+ */
 public class RegexMap<T> {
 
     protected NFAState<T> prefixlessStart = new NFAState<>();
@@ -35,12 +52,26 @@ public class RegexMap<T> {
     private long totalStates = 0L;
     private int ruleCount = 0;
 
+    private final boolean shareLeadingLoops;
+    // exit states of the shared leading loops, by key (see SharedHead)
+    private final Map<String, NFAState<T>> sharedHeadExits = new HashMap<>();
+
     public RegexMap() {
         this(RegexLimits.DEFAULTS);
     }
 
     public RegexMap(final RegexLimits limits) {
+        this(limits, true);
+    }
+
+    /**
+     * @param limits The limits
+     * @param shareLeadingLoops Whether to share a leading .* etc. across patterns. Only for tests, which compare
+     *                          matching with and without sharing.
+     */
+    RegexMap(final RegexLimits limits, final boolean shareLeadingLoops) {
         this.limits = Objects.requireNonNull(limits, "limits must not be null");
+        this.shareLeadingLoops = shareLeadingLoops;
     }
 
     /**
@@ -59,7 +90,20 @@ public class RegexMap<T> {
         // Parse and size-check before compiling anything, so that a rejected pattern leaves no trace and never
         // allocates its NFA.
         final List<Symbol> ast = parser.parse(patternString);
-        final long newStates = checkedEstimate(ast, patternString);
+        final long patternStates = checkedEstimate(ast, patternString);
+
+        final SharedHead head = shareLeadingLoops ? SharedHead.of(ast) : null;
+        final List<Symbol> remainder;
+        final long newStates;
+        if (head != null) {
+            remainder = ast.subList(1, ast.size());
+            // the shared loop is counted once, when it is first used
+            newStates = NFACompiler.estimateStates(remainder, Long.MAX_VALUE)
+                    + (sharedHeadExits.containsKey(head.key()) ? 0 : head.states());
+        } else {
+            remainder = ast;
+            newStates = patternStates;
+        }
 
         if (totalStates + newStates > limits.maxStatesTotal()) {
             throw new RegexLimitExceededException(RegexLimits.Limit.MAX_STATES_TOTAL, limits.maxStatesTotal(),
@@ -69,10 +113,13 @@ public class RegexMap<T> {
         }
 
         final NFACompiler<T> compiler = new NFACompiler<>();
-        final NFAFragment<T> nfaFragment = compiler.compileSequence(ast);
+        final NFAFragment<T> nfaFragment = compiler.compileSequence(remainder);
 
         final RegexEntry<T> entry;
-        if (isMergeable(nfaFragment.start)) {
+        if (head != null) {
+            entry = new RegexEntry<>(value, parser.getGroupCount(), ruleCount++);
+            attachToSharedHead(head, nfaFragment, compiler);
+        } else if (isMergeable(nfaFragment.start)) {
             // Note: if the fragment's start state is also an accepting state (the pattern matches the empty
             // string), its accepting entry stays with the merged-away start state, so the pattern never matches
             // the empty input. This is known and accepted: no caller matches empty input.
@@ -95,6 +142,76 @@ public class RegexMap<T> {
         }
 
         totalStates += newStates;
+    }
+
+    private void attachToSharedHead(final SharedHead head, final NFAFragment<T> remainder,
+                                    final NFACompiler<T> compiler) {
+        final NFAState<T> exit = sharedHeadExits.computeIfAbsent(head.key(), key -> {
+            final NFAFragment<T> loop = compiler.compileSequence(List.of(head.symbol()));
+            final NFAState<T> exitState = new NFAState<>();
+            // The loop's accepting states already have their loop-back transitions, so leaving the loop has the
+            // lower priority: the loop is greedy, like the loop of each pattern on its own.
+            for (final NFAState<T> accept : loop.accepts) {
+                accept.addEpsilon(exitState);
+            }
+            prefixlessStart.addEpsilon(loop.start);
+            return exitState;
+        });
+
+        final NFAState<T> start = remainder.start;
+        // Unlike the shared start state, the exit state is reached at different positions, so the remainder's
+        // start state can only be merged into it if the state has no group markers. It must not be accepting
+        // either: the exit state is reached after non-empty input, where the pattern must still match.
+        if (start.groupStarts.isEmpty() && start.groupEnds.isEmpty() && !remainder.accepts.contains(start)
+                && isMergeable(start)) {
+            exit.epsilonTransitions.addAll(start.epsilonTransitions);
+            start.charTransitions.forEach(exit::addCharTransitions);
+            start.charClassTransitions.forEach(exit::addCharClassTransition);
+        } else {
+            exit.addEpsilon(start);
+        }
+    }
+
+    /**
+     * A leading loop that patterns can share: {@code .*} or {@code .+}, possibly as the only content of a capture
+     * group without quantifier. Patterns share the loop if they have the same key, which includes the group number.
+     *
+     * @param key The key
+     * @param symbol The loop symbol, including the group, if any
+     * @param states The number of NFA states of the shared loop, including its exit state
+     */
+    private record SharedHead(String key, Symbol symbol, long states) {
+
+        static SharedHead of(final List<Symbol> ast) {
+            if (ast.isEmpty()) {
+                return null;
+            }
+            final Symbol first = ast.getFirst();
+            final String loopKey = anyCharLoopKey(first);
+            if (loopKey != null) {
+                return new SharedHead(loopKey, first, NFACompiler.estimateStates(List.of(first), Long.MAX_VALUE) + 1);
+            }
+            if (first instanceof Symbol.GroupSymbol group && group.getMinOccur() == 1 && group.getMaxOccur() == 1
+                    && group.getChildren().size() == 1) {
+                final String innerKey = anyCharLoopKey(group.getChildren().getFirst());
+                if (innerKey != null) {
+                    return new SharedHead(group.getGroupIndex() + "(" + innerKey + ")", first,
+                            NFACompiler.estimateStates(List.of(first), Long.MAX_VALUE) + 1);
+                }
+            }
+            return null;
+        }
+
+        private static String anyCharLoopKey(final Symbol symbol) {
+            if (symbol instanceof Symbol.AnyCharSymbol && symbol.getMaxOccur() == Integer.MAX_VALUE) {
+                return switch (symbol.getMinOccur()) {
+                    case 0 -> ".*";
+                    case 1 -> ".+";
+                    default -> null;
+                };
+            }
+            return null;
+        }
     }
 
     /**
