@@ -52,43 +52,71 @@ public class RegexReplacingLimitsTest {
 
     private static final String LONG_A = "a".repeat(400);
 
-    @Test(timeout = 2_000)
-    public void testThatAmbiguousCapturesAreStoppedUnderSkip() {
-        final RegexReplacing replacing = new RegexReplacing(true, null);
+    /**
+     * Matching keeps at most one thread per NFA state, so the number of active states is bounded by the size of the
+     * NFA. A very low limit still triggers, which is what these tests use to exercise the limit handling.
+     */
+    private static final RegexLimits TINY_ACTIVE_STATES = RegexLimits.builder().maxActiveStates(3).build();
+
+    @Test
+    public void testThatActiveStateLimitSkipsUnderSkip() {
+        final RegexReplacing replacing = new RegexReplacing(true, null, TINY_ACTIVE_STATES);
         replacing.put("(a*)(a*)(a*)", "x");
 
-        final long t0 = System.nanoTime();
         final List<ActionLog> actionLogs = new ArrayList<>();
-        final Optional<RegexReplacing.ReplacementResult> result = replacing.replace(LONG_A, actionLogs);
-        final long millis = (System.nanoTime() - t0) / 1_000_000;
+        final Optional<RegexReplacing.ReplacementResult> result = replacing.replace("aaaa", actionLogs);
 
         assertThat(result).isEmpty();
-        // Without limits this takes about 36 s. With the default limits it stops after about 160 ms (warm JIT);
-        // the bound leaves room for a cold JIT and slow CI runners.
-        assertThat(millis).isLessThan(1_000);
         assertThat(replacing.getLimitHitCount()).isEqualTo(1);
-        assertThat(replacing.getLimitHitCount(Limit.MAX_ACTIVE_STATES)
-                + replacing.getLimitHitCount(Limit.MAX_MATCH_WORK)).isEqualTo(1);
-        assertThat(actionLogs).hasSize(1);
-        assertThat(actionLogs.getFirst().getMessage()).startsWith("regex_replace limit exceeded: max_");
+        assertThat(replacing.getLimitHitCount(Limit.MAX_ACTIVE_STATES)).isEqualTo(1);
+        assertThat(actionLogs).extracting(ActionLog::getMessage)
+                .containsExactly("regex_replace limit exceeded: max_active_states=3");
         assertThat(actionLogs.getFirst().getInstructions().getFirst().getType()).isEqualTo("limit_exceeded");
 
-        replacing.replace(LONG_A);
+        replacing.replace("aaaa");
         assertThat(replacing.getLimitHitCount()).isEqualTo(2);
     }
 
-    @Test(timeout = 2_000)
-    public void testThatAmbiguousCapturesThrowUnderFail() {
+    @Test
+    public void testThatActiveStateLimitThrowsUnderFail() {
         final RegexReplacing replacing = new RegexReplacing(true, null,
-                RegexLimits.builder().onLimit(OnLimit.FAIL).build());
+                TINY_ACTIVE_STATES.toBuilder().onLimit(OnLimit.FAIL).build());
         replacing.put("(a*)(a*)(a*)", "x");
 
-        assertThatThrownBy(() -> replacing.replace(LONG_A))
+        assertThatThrownBy(() -> replacing.replace("aaaa"))
                 .isInstanceOf(RegexLimitExceededException.class)
                 .isInstanceOf(IllegalArgumentException.class)
                 .extracting(e -> ((RegexLimitExceededException) e).getLimit())
                 .isEqualTo(Limit.MAX_ACTIVE_STATES);
         assertThat(replacing.getLimitHitCount(Limit.MAX_ACTIVE_STATES)).isEqualTo(1);
+    }
+
+    @Test(timeout = 5_000)
+    public void testThatAmbiguousCapturesMatchQuicklyUnderDefaults() {
+        final RegexReplacing replacing = new RegexReplacing(true, null);
+        replacing.put("(a*)(a*)(a*)", "${1}-${2}-${3}");
+
+        final long t0 = System.nanoTime();
+        final Optional<RegexReplacing.ReplacementResult> result = replacing.replace(LONG_A);
+        final long millis = (System.nanoTime() - t0) / 1_000_000;
+
+        // greedy, leftmost-first: the first group takes everything
+        assertThat(result.map(RegexReplacing.ReplacementResult::replacement)).contains(LONG_A + "--");
+        assertThat(replacing.getLimitHitCount()).isZero();
+        // Before matching kept one thread per NFA state, this took about 36 s. Now it takes a few ms; the bound
+        // leaves room for a cold JIT and slow CI runners.
+        assertThat(millis).isLessThan(1_000);
+    }
+
+    @Test(timeout = 5_000)
+    public void testThatAmbiguousCapturesOnVeryLongTokensStayLinear() {
+        final String input = "a".repeat(10_000);
+        final RegexReplacing replacing = new RegexReplacing(true, null,
+                RegexLimits.builder().maxCandidateLength(input.length()).build());
+        replacing.put("(a*)(a*)(a*)(a*)(a*)", "${5}x");
+
+        assertThat(replacing.replace(input).map(RegexReplacing.ReplacementResult::replacement)).contains("x");
+        assertThat(replacing.getLimitHitCount()).isZero();
     }
 
     @Test(timeout = 2_000)
@@ -137,15 +165,16 @@ public class RegexReplacingLimitsTest {
 
     @Test
     public void testThatHigherLimitsAllowWhatDefaultsStop() {
+        final String input = "a".repeat(RegexLimits.DEFAULT_MAX_CANDIDATE_LENGTH + 1);
+
         final RegexReplacing defaults = new RegexReplacing(true, null);
-        defaults.put("(a*)(a*)(a*)", "x");
-        final String input = "a".repeat(120);
+        defaults.put("a+", "x");
         assertThat(defaults.replace(input)).isEmpty();
-        assertThat(defaults.getLimitHitCount()).isEqualTo(1);
+        assertThat(defaults.getLimitHitCount(Limit.MAX_CANDIDATE_LENGTH)).isEqualTo(1);
 
         final RegexReplacing higher = new RegexReplacing(true, null, RegexLimits.builder()
-                .maxActiveStates(1_000_000).maxMatchWork(100_000_000L).build());
-        higher.put("(a*)(a*)(a*)", "x");
+                .maxCandidateLength(input.length()).build());
+        higher.put("a+", "x");
         assertThat(higher.replace(input).map(RegexReplacing.ReplacementResult::replacement)).contains("x");
         assertThat(higher.getLimitHitCount()).isZero();
     }
@@ -157,7 +186,7 @@ public class RegexReplacingLimitsTest {
         assertThat(defaults.replace("aaaaaaaa")).isPresent();
 
         final RegexReplacing lower = new RegexReplacing(true, null,
-                RegexLimits.builder().maxActiveStates(5).build());
+                RegexLimits.builder().maxActiveStates(2).build());
         lower.put("(a*)(a*)", "x");
         assertThat(lower.replace("aaaaaaaa")).isEmpty();
         assertThat(lower.getLimitHitCount(Limit.MAX_ACTIVE_STATES)).isEqualTo(1);
@@ -177,10 +206,10 @@ public class RegexReplacingLimitsTest {
         assertThat(shallow.replace("a a a").map(RegexReplacing.ReplacementResult::replacement)).isPresent();
     }
 
-    @Test(timeout = 2_000)
+    @Test
     public void testThatRewriterLogsLimitHitAndLeavesQueryUnchanged() throws IOException {
-        final RegexReplaceRewriterFactory factory = factory("(a*)(a*)(a*) => x", RegexLimits.DEFAULTS);
-        final ExpandedQuery query = expanded(bq("b", LONG_A)).build();
+        final RegexReplaceRewriterFactory factory = factory("(a*)(a*)(a*) => x", TINY_ACTIVE_STATES);
+        final ExpandedQuery query = expanded(bq("b", "aaaa")).build();
 
         final RewriterOutput output = factory.createRewriter(null).rewrite(query, new DetailsLoggingAdapter());
 
@@ -188,8 +217,7 @@ public class RegexReplacingLimitsTest {
         assertThat(output.getRewriterLog()).isPresent();
         assertThat(output.getRewriterLog().get().hasAppliedRewriting()).isFalse();
         assertThat(output.getRewriterLog().get().getActionLogs()).extracting(ActionLog::getMessage)
-                .containsExactly("regex_replace limit exceeded: max_active_states="
-                        + RegexLimits.DEFAULT_MAX_ACTIVE_STATES);
+                .containsExactly("regex_replace limit exceeded: max_active_states=3");
         assertThat(factory.getLimitHitCount()).isEqualTo(1);
         assertThat(factory.getLimitHitCount(Limit.MAX_ACTIVE_STATES)).isEqualTo(1);
     }
@@ -206,11 +234,11 @@ public class RegexReplacingLimitsTest {
                 .containsExactly("a cat => dog");
     }
 
-    @Test(timeout = 2_000)
+    @Test
     public void testThatRewriterThrowsUnderFail() throws IOException {
         final RegexReplaceRewriterFactory factory = factory("(a*)(a*)(a*) => x",
-                RegexLimits.builder().onLimit(OnLimit.FAIL).build());
-        final ExpandedQuery query = expanded(bq(LONG_A)).build();
+                TINY_ACTIVE_STATES.toBuilder().onLimit(OnLimit.FAIL).build());
+        final ExpandedQuery query = expanded(bq("aaaa")).build();
 
         assertThatThrownBy(() -> factory.createRewriter(null).rewrite(query, new EmptySearchEngineRequestAdapter()))
                 .isInstanceOf(RegexLimitExceededException.class);
