@@ -17,6 +17,8 @@
  */
 package querqy.rewriter.regexreplace;
 
+import querqy.regex.RegexLimits;
+
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -28,16 +30,30 @@ public class RegexReplaceRewriterRulesParser {
 
     private final InputStreamReader inputStreamReader;
     private final boolean ignoreCase;
+    private final RegexLimits limits;
 
 
     public RegexReplaceRewriterRulesParser(final InputStreamReader inputStreamReader, final boolean ignoreCase) {
-        this.inputStreamReader = inputStreamReader;
-        this.ignoreCase = ignoreCase;
+        this(inputStreamReader, ignoreCase, RegexLimits.DEFAULTS);
     }
 
+    public RegexReplaceRewriterRulesParser(final InputStreamReader inputStreamReader, final boolean ignoreCase,
+                                           final RegexLimits limits) {
+        this.inputStreamReader = inputStreamReader;
+        this.ignoreCase = ignoreCase;
+        this.limits = limits;
+    }
+
+    /**
+     * Parses the rules.
+     *
+     * @return The rules
+     * @throws IOException if a rule is invalid, including rules that exceed one of the {@link RegexLimits}
+     */
     public RegexReplacing parserConfig() throws IOException {
 
-        final RegexReplacing replacing = new RegexReplacing(ignoreCase, null); // FIXME: inject ActionsLog
+        // Info logging is passed per call to RegexReplacing.replace(CharSequence, List)
+        final RegexReplacing replacing = new RegexReplacing(ignoreCase, null, limits);
 
         try (final BufferedReader bufferedReader = new BufferedReader(inputStreamReader)) {
 
@@ -60,7 +76,11 @@ public class RegexReplaceRewriterRulesParser {
                 final String pattern = parts[0].trim();
                 throwIfTrue(pattern.isEmpty(), LINE_FORMAT_ERROR, line);
 
-                replacing.put(pattern, parts[1].trim());
+                try {
+                    replacing.put(pattern, parts[1].trim());
+                } catch (final IllegalArgumentException e) {
+                    throw new IOException(e.getMessage() + " Found: " + line, e);
+                }
 
             }
 

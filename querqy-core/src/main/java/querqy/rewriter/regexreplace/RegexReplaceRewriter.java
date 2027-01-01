@@ -63,7 +63,7 @@ public class RegexReplaceRewriter extends AbstractNodeVisitor<Node> implements Q
 
         final String queryString = String.join(" ", collectedTerms);
 
-        return regexReplacing.replace(queryString).map(replacementResult ->
+        return regexReplacing.replace(queryString, actionLogs).map(replacementResult ->
                         RewriterOutput.builder()
                                 .expandedQuery(buildQueryFromSeqList(expandedQuery, replacementResult.replacement()))
                                 .rewriterLog(RewriterLog.builder()

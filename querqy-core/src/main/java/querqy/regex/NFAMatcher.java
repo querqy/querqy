@@ -23,15 +23,19 @@ import querqy.regex.NFAState.GroupEnd;
 import querqy.regex.NFAState.GroupStart;
 
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.IntFunction;
 
 public class NFAMatcher<T> {
 
-    private Set<ActiveState<T>> epsilonClosure(final Set<ActiveState<T>> states, final int position) {
+    private Set<ActiveState<T>> epsilonClosure(final Set<ActiveState<T>> states, final int position,
+                                               final MatchBudget budget) {
         final Set<ActiveState<T>> closure = new HashSet<>(states);
         final Deque<ActiveState<T>> stack = new ArrayDeque<>(states);
 
@@ -65,7 +69,9 @@ public class NFAMatcher<T> {
                 final ActiveState<T> ns = groupDelta > 0
                         ? new SuffixActiveState<>(next, cap, suffixTransition) : new ActiveState<>(next, cap);
 
+                budget.charge();
                 if (closure.add(ns)) {
+                    budget.checkActiveStates(closure.size());
                     stack.push(ns);
                 }
             }
@@ -85,7 +91,9 @@ public class NFAMatcher<T> {
 
                 final SuffixActiveState<T> ns = new SuffixActiveState<>(sTransition.suffix().start(), cap, sTransition);
 
+                budget.charge();
                 if (closure.add(ns)) {
+                    budget.checkActiveStates(closure.size());
                     stack.push(ns);
                 }
             }
@@ -96,11 +104,11 @@ public class NFAMatcher<T> {
     }
 
     private static Map<Integer, GroupMatch> materializeGroups(final CaptureEvents events, final int groupCount,
-                                                                          final CharSequence input) {
+                                                              final CharSequence input, final CharSequence group0) {
         final Map<Integer, GroupMatch> result = new HashMap<>();
 
         // group 0 = whole match
-        result.put(0, new GroupMatch(input, 0));
+        result.put(0, new GroupMatch(group0, 0));
 
         for (int g = 1; g <= groupCount; g++) {
             final Integer s = events.start.get(g);
@@ -130,7 +138,51 @@ public class NFAMatcher<T> {
     }
 
     public Set<MatchResult<T>> matchAll(final NFAState<T> start, final CharSequence input, final int offset) {
-        Set<MatchResult<T>> results = new HashSet<>();
+        return matchAll(start, input, offset, MatchBudget.unlimited());
+    }
+
+    /**
+     * Finds all matches of the NFA against the whole input from the given offset.
+     *
+     * @param start The start state
+     * @param input The input
+     * @param offset The offset in the input
+     * @param budget Every active state created is charged to this budget
+     * @return The matches
+     * @throws RegexLimitExceededException if the budget runs out or the active-state set grows too large
+     */
+    public Set<MatchResult<T>> matchAll(final NFAState<T> start, final CharSequence input, final int offset,
+                                        final MatchBudget budget) {
+        final List<Set<MatchResult<T>>> results = run(start, input, offset, new int[] {input.length()}, budget,
+                end -> input);
+        return results.getFirst();
+    }
+
+    /**
+     * Matches the prefixes of the input that end at the given positions, in a single pass over the input.
+     * <p>
+     * The result for {@code ends[i]} is the same as {@code matchAll(start, input.subSequence(0, ends[i]), 0)},
+     * but the shared prefixes are only processed once, and processing stops as soon as no state is active any
+     * more.
+     * </p>
+     *
+     * @param start The start state
+     * @param input The input
+     * @param ends The end positions of the prefixes, in ascending order
+     * @param budget Every active state created is charged to this budget
+     * @return One set of matches per end position, in the order of {@code ends}
+     * @throws RegexLimitExceededException if the budget runs out or the active-state set grows too large
+     */
+    public List<Set<MatchResult<T>>> matchPrefixes(final NFAState<T> start, final CharSequence input,
+                                                   final int[] ends, final MatchBudget budget) {
+        return run(start, input, 0, ends, budget, end -> input.subSequence(0, end));
+    }
+
+    private List<Set<MatchResult<T>>> run(final NFAState<T> start, final CharSequence input, final int offset,
+                                          final int[] ends, final MatchBudget budget,
+                                          final IntFunction<CharSequence> group0) {
+
+        final List<Set<MatchResult<T>>> results = new ArrayList<>(ends.length);
 
         // deal with start node:
         final CaptureEvents capStart = new CaptureEvents();
@@ -142,51 +194,67 @@ public class NFAMatcher<T> {
             capStart.end.put(ge.group(), offset);
         }
 
+        budget.charge();
+        Set<ActiveState<T>> current = epsilonClosure(Set.of(new ActiveState<>(start, capStart)), offset, budget);
 
-        Set<ActiveState<T>> current = epsilonClosure(Set.of(new ActiveState<>(start, capStart)), offset);
+        int pos = offset;
+        for (final int end : ends) {
 
-        for (int pos = offset; pos < input.length(); pos++) {
-            char c = input.charAt(pos);
-            Set<ActiveState<T>> next = new HashSet<>();
+            for (; pos < end; pos++) {
+                final char c = input.charAt(pos);
+                final Set<ActiveState<T>> next = new HashSet<>();
 
-            for (ActiveState<T> as : current) {
-                NFAState<T> s = as.state;
-                CaptureEvents cap = as.captures;
+                for (final ActiveState<T> as : current) {
+                    final NFAState<T> s = as.state;
+                    final CaptureEvents cap = as.captures;
 
-                // literal transitions
-                Set<NFAState<T>> literalTargets = s.charTransitions.get(c);
-                if (literalTargets != null) {
-                    for (final NFAState<T> t: literalTargets) {
-                        next.add(fromCapture(t, cap, as, pos));
+                    // literal transitions
+                    final Set<NFAState<T>> literalTargets = s.charTransitions.get(c);
+                    if (literalTargets != null) {
+                        for (final NFAState<T> t: literalTargets) {
+                            budget.charge();
+                            next.add(fromCapture(t, cap, as, pos));
+                        }
                     }
+
+                    for (final CharClassTransition<T> t: s.charClassTransitions) {
+                        if (t.predicate().matches(c)) {
+                            budget.charge();
+                            next.add(fromCapture(t.target(), cap, as, pos));
+                        }
+                    }
+
                 }
 
-                for (final CharClassTransition<T> t: s.charClassTransitions) {
-                    if (t.predicate().matches(c)) {
-                        next.add(fromCapture(t.target(), cap, as, pos));
+                if (next.isEmpty()) {
+                    // TODO suffixes
+                    // No state is active: neither this nor any longer prefix can match
+                    while (results.size() < ends.length) {
+                        results.add(new HashSet<>());
                     }
+                    return results;
                 }
 
+                budget.checkActiveStates(next.size());
+                current = epsilonClosure(next, pos + 1, budget);
             }
 
-            if (next.isEmpty()) {
-                // TODO suffixes
-                return results;
+            // collect matches from all accepting states
+            final Set<MatchResult<T>> matches = new HashSet<>();
+            CharSequence whole = null;
+            for (final ActiveState<T> as: current) {
+                for (final RegexEntry<T> re: as.getAccepting()) {
+                    if (whole == null) {
+                        whole = group0.apply(end);
+                    }
+                    matches.add(new MatchResult<>(re.value(), materializeGroups(as.captures, re.groupCount(), input,
+                            whole)));
+                }
             }
-
-            current = epsilonClosure(next, pos + 1);
-        }
-
-        // collect matches from all accepting states
-        for (final ActiveState<T> as: current) {
-            for (final RegexEntry<T> re: as.getAccepting()) {
-                results.add(new MatchResult<>(re.value(), materializeGroups(as.captures, re.groupCount(), input)));
-            }
+            results.add(matches);
         }
 
         return results;
     }
 
 }
-
-

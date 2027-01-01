@@ -23,15 +23,26 @@ import querqy.regex.Symbol.AnyDigitSymbol;
 import querqy.regex.Symbol.CharClassSymbol;
 import querqy.regex.Symbol.CharSymbol;
 import querqy.regex.Symbol.GroupSymbol;
+import querqy.regex.RegexLimits.Limit;
 
 import java.util.ArrayList;
 import java.util.List;
 
 public final class RegexParser {
 
+    private final RegexLimits limits;
     private String input;
     private int pos;
     private int nextGroupIndex = 1;
+    private int groupDepth = 0;
+
+    public RegexParser() {
+        this(RegexLimits.DEFAULTS);
+    }
+
+    public RegexParser(final RegexLimits limits) {
+        this.limits = limits;
+    }
 
     public List<Symbol> parse(final String regex) {
         return parse(regex, 1);
@@ -42,6 +53,7 @@ public final class RegexParser {
         this.input = regex;
         this.pos = 0;
         this.nextGroupIndex = nextGroupIndex;
+        this.groupDepth = 0;
 
         final List<Symbol> symbols = parseAlternation(false);// parseSequence(false);
 
@@ -107,10 +119,15 @@ public final class RegexParser {
 
         // group
         if (c == '(') {
+            if (++groupDepth > limits.maxNestingDepth()) {
+                throw limitError(Limit.MAX_NESTING_DEPTH, limits.maxNestingDepth(),
+                        "Groups nested more than " + limits.maxNestingDepth() + " levels deep");
+            }
             pos++; // consume '('
             int groupIndex = nextGroupIndex++;
             List<Symbol> children = parseAlternation(true);//parseSequence(true);
             pos++; // consume ')'
+            groupDepth--;
             base =  new GroupSymbol(groupIndex, children);
         } else if (c == '.') {
             pos++;
@@ -237,11 +254,22 @@ public final class RegexParser {
             throw error("Expected number");
         }
 
-        int n = 0;
+        final int start = pos;
+        long n = 0;
         while (pos < input.length() && Character.isDigit(input.charAt(pos))) {
             n = n * 10 + (input.charAt(pos++) - '0');
+            if (n > limits.maxRepetition()) {
+                pos = start;
+                throw limitError(Limit.MAX_REPETITION, limits.maxRepetition(),
+                        "Repetition count greater than " + limits.maxRepetition());
+            }
         }
-        return n;
+        return (int) n;
+    }
+
+    private RegexLimitExceededException limitError(final Limit limit, final long value, final String msg) {
+        return new RegexLimitExceededException(limit, value,
+                msg + " at position " + pos + " (" + limit.getSettingName() + "=" + value + ")");
     }
 
     private IllegalArgumentException error(final String msg) {

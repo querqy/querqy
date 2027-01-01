@@ -23,10 +23,9 @@ import querqy.regex.Symbol.CharSymbol;
 import querqy.regex.Symbol.GroupSymbol;
 
 import java.util.HashSet;
-import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 public final class NFACompiler<T> {
 
@@ -59,8 +58,11 @@ public final class NFACompiler<T> {
         if (s instanceof AlternationSymbol a) {
             return compileAlternation(a);
         }
-        final NFAFragment<T> base = makeBaseFragment(s);
-        return applyQuantifier(base, s.getMinOccur(), s.getMaxOccur(), s instanceof GroupSymbol ? ((GroupSymbol)s).getGroupIndex() : -1);
+        if (s.getMaxOccur() == 0) {
+            // x{0} / x{0,0} matches the empty string only - don't build x at all
+            return NFAFragment.empty();
+        }
+        return applyQuantifier(() -> makeBaseFragment(s), s.getMinOccur(), s.getMaxOccur());
     }
 
     private NFAFragment<T> makeBaseFragment(final Symbol s) {
@@ -81,10 +83,18 @@ public final class NFACompiler<T> {
         return new NFAFragment<>(start, Set.of(accept));
     }
 
-    private NFAFragment<T> applyQuantifier(final NFAFragment<T> frag, final int min, final int max,
-                                           final int groupIdx) {
-        if (min==1 && max==1) {
-            return cloneFragment(frag);
+    /**
+     * Builds the repetition of a fragment. Every copy is a freshly built fragment, so that the states allocated
+     * here are exactly the states reachable from the result (see {@link #estimateStates(List, long)}).
+     *
+     * @param base Builds a new copy of the fragment to repeat on every call
+     * @param min The minimum number of occurrences
+     * @param max The maximum number of occurrences, {@link Integer#MAX_VALUE} for unbounded. Must be &gt; 0.
+     * @return The fragment
+     */
+    private NFAFragment<T> applyQuantifier(final Supplier<NFAFragment<T>> base, final int min, final int max) {
+        if (min == 1 && max == 1) {
+            return base.get();
         }
 
         NFAFragment<T> result;
@@ -93,21 +103,13 @@ public final class NFACompiler<T> {
         } else {
             result = null;
             for (int i = 0; i < min; i++) {
-                final NFAFragment<T> copy = cloneFragment(frag);
-                if (groupIdx >= 0) {
-                    attachGroupMarkers(copy, groupIdx);
-                }
-                result = concatenate(result, copy);
+                result = concatenate(result, base.get());
             }
         }
 
-
         // optional part
         if (max == Integer.MAX_VALUE) {
-            final NFAFragment<T> copy = cloneFragment(frag);
-            if (groupIdx >= 0) {
-                attachGroupMarkers(copy, groupIdx);
-            }
+            final NFAFragment<T> copy = base.get();
 
             for (final NFAState<T> a: result.accepts) {
                 a.addEpsilon(copy.start);
@@ -129,8 +131,7 @@ public final class NFACompiler<T> {
         final int optional = max - min;
         NFAFragment<T> current = result;
         for (int i = 0; i < optional; i++) {
-            final NFAFragment<T> copy = cloneFragment(frag);
-            if (groupIdx >= 0) attachGroupMarkers(copy, groupIdx);
+            final NFAFragment<T> copy = base.get();
 
             // allow skipping this repetition
             for (final NFAState<T> a: current.accepts) {
@@ -147,6 +148,72 @@ public final class NFACompiler<T> {
 
     }
 
+    /**
+     * Computes the number of NFA states that {@link #compileSequence(List)} creates for the given symbols, without
+     * creating them. All of them are reachable from the start state of the compiled fragment.
+     *
+     * @param symbols The parsed pattern
+     * @param cap Stop computing once the number exceeds this value
+     * @return The number of states, or a value greater than {@code cap} (possibly {@link Long#MAX_VALUE}) if the
+     *         number exceeds {@code cap}
+     */
+    public static long estimateStates(final List<Symbol> symbols, final long cap) {
+        if (symbols.isEmpty()) {
+            return 1; // NFAFragment.empty()
+        }
+        long sum = 0;
+        for (final Symbol symbol: symbols) {
+            sum = saturatedAdd(sum, estimateOne(symbol, cap));
+            if (sum > cap) {
+                return sum;
+            }
+        }
+        return sum;
+    }
+
+    private static long estimateOne(final Symbol s, final long cap) {
+        if (s instanceof AlternationSymbol alt) {
+            long sum = 1; // the alternation's own start state
+            for (final List<Symbol> branch: alt.alternatives) {
+                sum = saturatedAdd(sum, estimateStates(branch, cap));
+                if (sum > cap) {
+                    return sum;
+                }
+            }
+            return sum;
+        }
+
+        final int min = s.getMinOccur();
+        final int max = s.getMaxOccur();
+        if (max == 0) {
+            return 1;
+        }
+
+        final long base = (s instanceof GroupSymbol gs) ? estimateStates(gs.getChildren(), cap) : 2;
+        if (base > cap) {
+            return base;
+        }
+
+        final long copies;
+        if (min == 1 && max == 1) {
+            return base;
+        } else if (min == 0) {
+            copies = (max == Integer.MAX_VALUE) ? 1 : max;
+            return saturatedAdd(1, saturatedMultiply(copies, base)); // 1 = the empty start fragment
+        } else {
+            copies = (long) min + ((max == Integer.MAX_VALUE) ? 1 : (long) max - min);
+            return saturatedMultiply(copies, base);
+        }
+    }
+
+    private static long saturatedAdd(final long a, final long b) {
+        final long r = a + b;
+        return (r < 0) ? Long.MAX_VALUE : r;
+    }
+
+    private static long saturatedMultiply(final long a, final long b) {
+        return (a != 0 && b > Long.MAX_VALUE / a) ? Long.MAX_VALUE : a * b;
+    }
 
     private static <T> void attachGroupMarkers(final NFAFragment<T> frag, final int groupIndex) {
         frag.start.addGroupStart(groupIndex);
@@ -159,40 +226,6 @@ public final class NFACompiler<T> {
         if (a == null) return b;
         for (final NFAState<T> as : a.accepts) as.addEpsilon(b.start);
         return new NFAFragment<>(a.start, b.accepts);
-    }
-
-    private static <T> NFAFragment<T> cloneFragment(final NFAFragment<T> original) {
-        final Map<NFAState<T>, NFAState<T>> clones = new IdentityHashMap<>();
-        final NFAState<T> newStart = cloneState(original.start, clones);
-        final Set<NFAState<T>> newAccepts = new HashSet<>();
-        for (final NFAState<T> a: original.accepts) {
-            newAccepts.add(clones.get(a));
-        }
-        return new NFAFragment<>(newStart, newAccepts);
-    }
-
-    private static <T> NFAState<T> cloneState(final NFAState<T> state, final Map<NFAState<T>, NFAState<T>> clones) {
-        if (clones.containsKey(state)) return clones.get(state);
-        final NFAState<T> copy = new NFAState<T>();
-        copy.groupStarts.addAll(state.groupStarts);
-        copy.groupEnds.addAll(state.groupEnds);
-        clones.put(state, copy);
-
-        for (final Map.Entry<Character, Set<NFAState<T>>> e: state.charTransitions.entrySet()) {
-            for (final NFAState<T> target: e.getValue()) {
-                copy.addCharTransition(e.getKey(), cloneState(target, clones));
-            }
-        }
-
-        for (final CharClassTransition<T> t: state.charClassTransitions) {
-            copy.charClassTransitions.add(new CharClassTransition<>(t.predicate(), cloneState(t.target(), clones)));
-        }
-
-        for (final NFAState<T> t: state.epsilonTransitions) {
-            copy.epsilonTransitions.add(cloneState(t, clones));
-        }
-
-        return copy;
     }
 
 }
