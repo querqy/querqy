@@ -19,9 +19,9 @@ package querqy.regex;
 
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -32,34 +32,35 @@ public final class NFAState<T> {
 
     public record GroupEnd(int group) {}
 
-    public record SuffixTransition<T>(NFASuffix<T> suffix, Set<RegexEntry<T>> accepting, int groupsBeforeSuffix) {}
 
     // TODO: create these collections on demand only?
+
+    // All transition collections keep insertion order: the NFAMatcher explores transitions in this order, which
+    // defines the priority of alternative paths (greedy quantifiers, left-to-right alternatives). See NFACompiler.
 
     // literal character transitions
     public final Map<Character, Set<NFAState<T>>> charTransitions = new HashMap<>();
 
-    public final Set<CharClassTransition<T>> charClassTransitions = new HashSet<>();
+    public final Set<CharClassTransition<T>> charClassTransitions = new LinkedHashSet<>();
 
-    private Set<SuffixTransition<T>> suffixTransitions = null;
 
     // group starts / ends. These do not consume input. We're using them to index group matches.
     public final List<GroupStart> groupStarts = new ArrayList<>();
     public final List<GroupEnd> groupEnds = new ArrayList<>();
 
     // epsilon transitions
-    public final Set<NFAState<T>> epsilonTransitions = new HashSet<>();
+    public final Set<NFAState<T>> epsilonTransitions = new LinkedHashSet<>();
 
     // filled later when combining regexes
     public final Set<RegexEntry<T>> accepting = new HashSet<>();
 
 
     public void addCharTransition(final char c, final NFAState<T> target) {
-        charTransitions.computeIfAbsent(c, k -> new HashSet<>()).add(target);
+        charTransitions.computeIfAbsent(c, k -> new LinkedHashSet<>()).add(target);
     }
 
     public void addCharTransitions(final char c, final Set<NFAState<T>> target) {
-        charTransitions.computeIfAbsent(c, k -> new HashSet<>()).addAll(target);
+        charTransitions.computeIfAbsent(c, k -> new LinkedHashSet<>()).addAll(target);
     }
 
     public void addCharClassTransition(final CharClassTransition<T> transition) {
@@ -68,17 +69,6 @@ public final class NFAState<T> {
 
     public void addEpsilon(final NFAState<T> target) {
         epsilonTransitions.add(target);
-    }
-
-    public void addSuffixTransition(final SuffixTransition<T> suffixTransition) {
-        if (suffixTransitions == null) {
-            suffixTransitions = new HashSet<>();
-        }
-        suffixTransitions.add(suffixTransition);
-    }
-
-    public Set<SuffixTransition<T>> getSuffixTransitions() {
-        return suffixTransitions == null ? Collections.emptySet() : suffixTransitions;
     }
 
     public void addGroupStart(final int group) {

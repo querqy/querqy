@@ -17,124 +17,154 @@
  */
 package querqy.regex;
 
-import querqy.regex.ActiveState.SuffixActiveState;
 import querqy.regex.MatchResult.GroupMatch;
 import querqy.regex.NFAState.GroupEnd;
 import querqy.regex.NFAState.GroupStart;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntFunction;
+import java.util.function.IntUnaryOperator;
 
+/**
+ * Matches an input against an NFA, simulating all paths through the NFA in lockstep (a Pike VM).
+ * <p>
+ * Each path ("thread") is an NFA state plus the capture positions recorded along the path. Threads are kept in
+ * priority order: the order of the NFA's transitions, which the {@link NFACompiler} creates so that quantifiers
+ * are greedy and alternatives are tried from left to right. At each position, at most one thread per NFA state is
+ * kept - the one with the highest priority. Threads that reach the same state have the same future, so dropping
+ * the lower-priority ones loses no matches, and the work per input character is bounded by the size of the NFA.
+ * </p>
+ * <p>
+ * The matcher runs in 'set mode': it reports every pattern (rule) that matches, each with the captures of its
+ * highest-priority matching thread. This gives the same captures as leftmost-first backtracking engines like
+ * {@link java.util.regex}.
+ * </p>
+ * <p>
+ * The matcher holds no state and can be shared between threads.
+ * </p>
+ */
 public class NFAMatcher<T> {
 
-    private Set<ActiveState<T>> epsilonClosure(final Set<ActiveState<T>> states, final int position,
-                                               final MatchBudget budget) {
-        final Set<ActiveState<T>> closure = new HashSet<>(states);
-        final Deque<ActiveState<T>> stack = new ArrayDeque<>(states);
+    /**
+     * A path through the NFA: the current state and the captures recorded so far.
+     */
+    private record NFAThread<T>(NFAState<T> state, Captures captures) {}
 
-        while (!stack.isEmpty()) {
-            final ActiveState<T> cur = stack.pop();
-            final NFAState.SuffixTransition<T> suffixTransition;
-            final int groupDelta;
-            if (cur instanceof SuffixActiveState<T> suffixActiveState) {
-                suffixTransition = suffixActiveState.suffixTransition;
-                groupDelta = suffixTransition.groupsBeforeSuffix();
-            } else {
-                suffixTransition = null;
-                groupDelta = 0;
-            }
+    /**
+     * An entry of the depth-first search in {@link #addThread}: either a state to enter, or - for an accepting state
+     * whose outgoing transitions have all been explored - the acceptance of that state.
+     */
+    private record StackEntry<T>(NFAState<T> state, Captures captures, boolean acceptance) {}
 
-            final NFAState<T> s = cur.state;
+    /**
+     * The threads at one input position, in priority order.
+     *
+     * @param threads The threads, used to consume the next input character
+     * @param accepting The threads in accepting states, in priority order, used to collect the matches
+     */
+    private record ThreadList<T>(List<NFAThread<T>> threads, List<NFAThread<T>> accepting,
+                                 Set<NFAState<T>> visited) {
 
-            for (final NFAState<T> next : s.epsilonTransitions) {
-
-                // copy FIRST
-                CaptureEvents cap = cur.captures.copy();
-
-                // THEN apply group markers of *next*
-                for (final GroupStart gs : next.groupStarts) {
-                    cap.start.put(gs.group() + groupDelta, position);
-                }
-                for (final GroupEnd ge : next.groupEnds) {
-                    cap.end.put(ge.group() + groupDelta, position);
-                }
-
-                final ActiveState<T> ns = groupDelta > 0
-                        ? new SuffixActiveState<>(next, cap, suffixTransition) : new ActiveState<>(next, cap);
-
-                budget.charge();
-                if (closure.add(ns)) {
-                    budget.checkActiveStates(closure.size());
-                    stack.push(ns);
-                }
-            }
-
-
-            for (final NFAState.SuffixTransition<T> sTransition: s.getSuffixTransitions()) {
-                // copy FIRST
-                CaptureEvents cap = cur.captures.copy();
-
-                // THEN apply group markers of *next*
-                for (final GroupStart gs : sTransition.suffix().start().groupStarts) {
-                    cap.start.put(gs.group() + sTransition.groupsBeforeSuffix(), position);
-                }
-                for (final GroupEnd ge : sTransition.suffix().start().groupEnds) {
-                    cap.end.put(ge.group() +  sTransition.groupsBeforeSuffix(), position);
-                }
-
-                final SuffixActiveState<T> ns = new SuffixActiveState<>(sTransition.suffix().start(), cap, sTransition);
-
-                budget.charge();
-                if (closure.add(ns)) {
-                    budget.checkActiveStates(closure.size());
-                    stack.push(ns);
-                }
-            }
-
+        ThreadList() {
+            this(new ArrayList<>(), new ArrayList<>(), Collections.newSetFromMap(new IdentityHashMap<>()));
         }
-
-        return closure;
     }
 
-    private static Map<Integer, GroupMatch> materializeGroups(final CaptureEvents events, final int groupCount,
-                                                              final CharSequence input, final CharSequence group0) {
+    /**
+     * Adds a thread for the given state, and for all states reachable from it via epsilon transitions, to the
+     * list, in priority order (depth-first, in transition order). States that are already in the list (visited)
+     * are skipped. Group markers are applied when a state is entered.
+     * <p>
+     * Accepting a match in a state means that the pattern ends there, which is the path of lowest priority out of
+     * that state: a greedy quantifier at the end of a pattern prefers to continue. So the acceptance of a state is
+     * recorded after everything reachable from it via epsilon transitions (post-order).
+     * </p>
+     */
+    private void addThread(final ThreadList<T> list, final NFAState<T> state, final Captures captures,
+                           final int position, final MatchBudget budget) {
+
+        final Deque<StackEntry<T>> stack = new ArrayDeque<>();
+        stack.push(new StackEntry<>(state, captures, false));
+
+        while (!stack.isEmpty()) {
+            final StackEntry<T> entry = stack.pop();
+            final NFAState<T> s = entry.state();
+            if (entry.acceptance()) {
+                list.accepting().add(new NFAThread<>(s, entry.captures()));
+                continue;
+            }
+            budget.charge();
+            if (!list.visited().add(s)) {
+                continue;
+            }
+
+            Captures caps = entry.captures();
+            for (final GroupStart gs : s.groupStarts) {
+                caps = caps.withStart(gs.group(), position);
+            }
+            for (final GroupEnd ge : s.groupEnds) {
+                caps = caps.withEnd(ge.group(), position);
+            }
+
+            list.threads().add(new NFAThread<>(s, caps));
+            budget.checkActiveStates(list.threads().size());
+
+            if (!s.accepting.isEmpty()) {
+                // popped after all successors have been explored
+                stack.push(new StackEntry<>(s, caps, true));
+            }
+
+            // push in reverse order so that the first transition is explored first
+            final int size = s.epsilonTransitions.size();
+            if (size == 1) {
+                stack.push(new StackEntry<>(s.epsilonTransitions.iterator().next(), caps, false));
+            } else if (size > 1) {
+                final List<NFAState<T>> targets = new ArrayList<>(s.epsilonTransitions);
+                for (int i = size - 1; i >= 0; i--) {
+                    stack.push(new StackEntry<>(targets.get(i), caps, false));
+                }
+            }
+        }
+    }
+
+    private static Map<Integer, GroupMatch> materializeGroups(final Captures threadCaptures, final RegexEntry<?> entry,
+                                                              final int offset, final CharSequence input,
+                                                              final CharSequence group0) {
         final Map<Integer, GroupMatch> result = new HashMap<>();
 
         // group 0 = whole match
         result.put(0, new GroupMatch(group0, 0));
 
+        // The markers of the pattern's own start state, if it was merged into the shared start state, come first:
+        // any marker that the thread recorded later takes precedence.
+        Captures initial = Captures.EMPTY;
+        for (final int g : entry.initialGroupStarts()) {
+            initial = initial.withStart(g, offset);
+        }
+        for (final int g : entry.initialGroupEnds()) {
+            initial = initial.withEnd(g, offset);
+        }
+        final IntUnaryOperator initialStart = initial::start;
+        final IntUnaryOperator initialEnd = initial::end;
+
+        final int groupCount = entry.groupCount();
         for (int g = 1; g <= groupCount; g++) {
-            final Integer s = events.start.get(g);
-            final Integer e = events.end.get(g);
-            if (s != null && e != null && s <= e) {
+            final int s = threadCaptures.startOrElse(g, initialStart);
+            final int e = threadCaptures.endOrElse(g, initialEnd);
+            if (Captures.isSet(s) && Captures.isSet(e) && s <= e) {
                 result.put(g, new GroupMatch(input.subSequence(s, e), s));
             }
         }
         return result;
-    }
-
-    private ActiveState<T> fromCapture(final NFAState<T> state, CaptureEvents cap, final ActiveState<T> source, final int currentPos) {
-        final ActiveState<T> copy;
-        final int groupDelta;
-        if (source instanceof ActiveState.SuffixActiveState<T> suffixActiveState) {
-            copy = new SuffixActiveState<>(state, cap.copy(), suffixActiveState.suffixTransition);
-            groupDelta = suffixActiveState.suffixTransition.groupsBeforeSuffix();
-        } else {
-            copy = new ActiveState<T>(state, cap.copy());
-            groupDelta = 0;
-        }
-
-        for (final GroupEnd groupEnd: state.groupEnds) {
-            copy.captures.end.put(groupEnd.group() + groupDelta, currentPos + 1);
-        }
-        return copy;
     }
 
     public Set<MatchResult<T>> matchAll(final NFAState<T> start, final CharSequence input, final int offset) {
@@ -147,9 +177,9 @@ public class NFAMatcher<T> {
      * @param start The start state
      * @param input The input
      * @param offset The offset in the input
-     * @param budget Every active state created is charged to this budget
-     * @return The matches
-     * @throws RegexLimitExceededException if the budget runs out or the active-state set grows too large
+     * @param budget Every thread created is charged to this budget
+     * @return The matches, at most one per pattern
+     * @throws RegexLimitExceededException if the budget runs out or the number of threads grows too large
      */
     public Set<MatchResult<T>> matchAll(final NFAState<T> start, final CharSequence input, final int offset,
                                         final MatchBudget budget) {
@@ -162,16 +192,15 @@ public class NFAMatcher<T> {
      * Matches the prefixes of the input that end at the given positions, in a single pass over the input.
      * <p>
      * The result for {@code ends[i]} is the same as {@code matchAll(start, input.subSequence(0, ends[i]), 0)},
-     * but the shared prefixes are only processed once, and processing stops as soon as no state is active any
-     * more.
+     * but the shared prefixes are only processed once, and processing stops as soon as no thread is left.
      * </p>
      *
      * @param start The start state
      * @param input The input
      * @param ends The end positions of the prefixes, in ascending order
-     * @param budget Every active state created is charged to this budget
+     * @param budget Every thread created is charged to this budget
      * @return One set of matches per end position, in the order of {@code ends}
-     * @throws RegexLimitExceededException if the budget runs out or the active-state set grows too large
+     * @throws RegexLimitExceededException if the budget runs out or the number of threads grows too large
      */
     public List<Set<MatchResult<T>>> matchPrefixes(final NFAState<T> start, final CharSequence input,
                                                    final int[] ends, final MatchBudget budget) {
@@ -184,77 +213,73 @@ public class NFAMatcher<T> {
 
         final List<Set<MatchResult<T>>> results = new ArrayList<>(ends.length);
 
-        // deal with start node:
-        final CaptureEvents capStart = new CaptureEvents();
-
-        for (final GroupStart gs : start.groupStarts) {
-            capStart.start.put(gs.group(), offset);
-        }
-        for (final GroupEnd ge : start.groupEnds) {
-            capStart.end.put(ge.group(), offset);
-        }
-
-        budget.charge();
-        Set<ActiveState<T>> current = epsilonClosure(Set.of(new ActiveState<>(start, capStart)), offset, budget);
+        ThreadList<T> current = new ThreadList<>();
+        addThread(current, start, Captures.EMPTY, offset, budget);
 
         int pos = offset;
         for (final int end : ends) {
 
             for (; pos < end; pos++) {
                 final char c = input.charAt(pos);
-                final Set<ActiveState<T>> next = new HashSet<>();
+                final ThreadList<T> next = new ThreadList<>();
 
-                for (final ActiveState<T> as : current) {
-                    final NFAState<T> s = as.state;
-                    final CaptureEvents cap = as.captures;
+                for (final NFAThread<T> thread : current.threads()) {
+                    final NFAState<T> s = thread.state();
 
-                    // literal transitions
                     final Set<NFAState<T>> literalTargets = s.charTransitions.get(c);
                     if (literalTargets != null) {
-                        for (final NFAState<T> t: literalTargets) {
-                            budget.charge();
-                            next.add(fromCapture(t, cap, as, pos));
+                        for (final NFAState<T> target : literalTargets) {
+                            addThread(next, target, thread.captures(), pos + 1, budget);
                         }
                     }
 
-                    for (final CharClassTransition<T> t: s.charClassTransitions) {
+                    for (final CharClassTransition<T> t : s.charClassTransitions) {
                         if (t.predicate().matches(c)) {
-                            budget.charge();
-                            next.add(fromCapture(t.target(), cap, as, pos));
+                            addThread(next, t.target(), thread.captures(), pos + 1, budget);
                         }
                     }
-
                 }
 
-                if (next.isEmpty()) {
-                    // TODO suffixes
-                    // No state is active: neither this nor any longer prefix can match
+                if (next.threads().isEmpty()) {
+                    // No thread is left: neither this nor any longer prefix can match
                     while (results.size() < ends.length) {
                         results.add(new HashSet<>());
                     }
                     return results;
                 }
 
-                budget.checkActiveStates(next.size());
-                current = epsilonClosure(next, pos + 1, budget);
+                current = next;
             }
 
-            // collect matches from all accepting states
-            final Set<MatchResult<T>> matches = new HashSet<>();
-            CharSequence whole = null;
-            for (final ActiveState<T> as: current) {
-                for (final RegexEntry<T> re: as.getAccepting()) {
-                    if (whole == null) {
-                        whole = group0.apply(end);
-                    }
-                    matches.add(new MatchResult<>(re.value(), materializeGroups(as.captures, re.groupCount(), input,
-                            whole)));
-                }
-            }
-            results.add(matches);
+            results.add(collectMatches(current.accepting(), input, offset, end, group0));
         }
 
         return results;
+    }
+
+    /**
+     * Collects the matches of the accepting threads (in priority order): for each pattern, the highest-priority
+     * thread wins.
+     */
+    private Set<MatchResult<T>> collectMatches(final List<NFAThread<T>> threads, final CharSequence input,
+                                               final int offset,
+                                               final int end, final IntFunction<CharSequence> group0) {
+        final Set<MatchResult<T>> matches = new HashSet<>();
+        Set<Integer> matchedRules = null;
+        CharSequence whole = null;
+        for (final NFAThread<T> thread : threads) {
+            for (final RegexEntry<T> entry : thread.state().accepting) {
+                if (matchedRules == null) {
+                    matchedRules = new HashSet<>();
+                    whole = group0.apply(end);
+                }
+                if (matchedRules.add(entry.ruleId())) {
+                    matches.add(new MatchResult<>(entry.value(), materializeGroups(thread.captures(),
+                            entry, offset, input, whole)));
+                }
+            }
+        }
+        return matches;
     }
 
 }

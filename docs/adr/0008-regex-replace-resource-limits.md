@@ -49,7 +49,7 @@ configurations must not be able to raise them. Search engine integrations do nee
     NFA size from the parsed pattern with saturating arithmetic. Tests check that it equals the
     number of states reachable in the compiled NFA.
   - `maxStatesTotal` (250,000, about 140 MB): `RegexMap` keeps a running total over all
-    patterns, prefixes and suffixes.
+    patterns (and, until ADR-0009 removed them, prefixes and suffixes).
 
   Violations throw `RegexLimitExceededException`. `RegexReplaceRewriterRulesParser` turns it,
   like any other invalid pattern, into an `IOException` that contains the rule line.
@@ -116,9 +116,10 @@ configurations must not be able to raise them. Search engine integrations do nee
   queries. The 5,000-rule calibration set stays below the limit at p99 but not for its longest
   (30-token) queries, which need up to 6.7M work units. Integrations with such rule sets should raise the limit until the follow-up change
   lands.
-- Not addressed: the cause of the polynomial growth, that is, deduplicating active states per
-  NFA state and leftmost-first priority (Pike VM style). The limits bound its effect; the fix
-  can follow separately.
+- Not addressed here: the cause of the polynomial growth, that is, deduplicating active states
+  per NFA state and leftmost-first priority (Pike VM style). The limits bound its effect.
+  [ADR-0009](0009-leftmost-first-submatch-matching.md) removes the cause; the limits stay as a
+  safety net.
 
 ## References
 

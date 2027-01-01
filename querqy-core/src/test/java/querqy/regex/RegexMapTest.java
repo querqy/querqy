@@ -216,18 +216,6 @@ public class RegexMapTest {
     }
 
     @Test
-    public void testMatchAll() {
-        RegexMap<String> lookup = new RegexMap<>();
-        lookup.put("\\d", "1", "([^ ]+ ){0,}", "( [^ ]+){0,}");
-        lookup.put("7", "2", "([^ ]+ ){0,}", "( [^ ]+){0,}");
-        assertEquals(Set.of(
-                        matchResult("1", "7"),
-                        matchResult("2", "7")),
-                lookup.getAll("7"));
-
-    }
-
-    @Test
     public void testAlternation() {
         RegexMap<String> lookup = new RegexMap<>();
         lookup.put("a(b|c)d", "1");

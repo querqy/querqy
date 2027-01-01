@@ -59,7 +59,7 @@ public class RegexLimitsCalibration {
             final RegexMap<String> map = new RegexMap<>(UNLIMITED);
             final List<String> rules = rules(ruleCount, random);
             for (final String rule : rules) {
-                map.put("(" + rule + ")", rule);
+                map.put(rule, rule);
             }
             final List<String> queries = queries(2_000, random);
             // warm up
@@ -87,10 +87,10 @@ public class RegexLimitsCalibration {
         }
 
         System.out.println();
-        System.out.println("Adversarial rule ((a*)(a*)(a*)), single token of n x 'a'");
+        System.out.println("Adversarial rule (a*)(a*)(a*), single token of n x 'a'");
         System.out.println("n | work | peak active | ms | ns per work unit");
         final RegexMap<String> adversarial = new RegexMap<>(UNLIMITED);
-        adversarial.put("((a*)(a*)(a*))", "x");
+        adversarial.put("(a*)(a*)(a*)", "x");
         for (final int n : new int[] {25, 50, 75, 100, 150, 200}) {
             run(adversarial, "a".repeat(n)); // warm up
             final long t0 = System.nanoTime();
