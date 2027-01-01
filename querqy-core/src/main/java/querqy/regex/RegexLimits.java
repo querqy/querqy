@@ -89,7 +89,7 @@ public record RegexLimits(int maxRepetition, int maxNestingDepth, int maxStatesP
     public static final int DEFAULT_MAX_STATES_PER_PATTERN = 10_000;
     public static final long DEFAULT_MAX_STATES_TOTAL = 250_000L;
     public static final int DEFAULT_MAX_ACTIVE_STATES = 10_000;
-    public static final long DEFAULT_MAX_MATCH_WORK = 5_000_000L;
+    public static final long DEFAULT_MAX_MATCH_WORK = 2_000_000L;
     public static final int DEFAULT_MAX_CANDIDATE_LENGTH = 1_024;
     public static final int DEFAULT_MAX_MATCH_SPAN_TOKENS = 32;
     public static final int DEFAULT_MAX_REPLACEMENT_DEPTH = 256;

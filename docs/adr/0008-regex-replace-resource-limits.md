@@ -65,7 +65,8 @@ configurations must not be able to raise them. Search engine integrations do nee
 - **Match-time limits**, counted in a `MatchBudget` that is created per `replace` call (not
   shared, so rewriters stay thread-safe):
   - `maxActiveStates` (10,000): the size of the active-state set at any step;
-  - `maxMatchWork` (5,000,000): the total number of active states created in one `replace` call;
+  - `maxMatchWork` (5,000,000; lowered to 2,000,000 by [ADR-0010](0010-shared-states-in-regexmap.md)): the
+    total number of active states created in one `replace` call;
   - `maxCandidateLength` (1,024): longer candidates are not matched.
 
   The defaults come from `RegexLimitsCalibration`, which uses synthetic rule sets where 10% of
@@ -115,7 +116,8 @@ configurations must not be able to raise them. Search engine integrations do nee
 - Rule sets with thousands of rules that start with `.*`/`(.*)` can hit `maxMatchWork` on long
   queries. The 5,000-rule calibration set stays below the limit at p99 but not for its longest
   (30-token) queries, which need up to 6.7M work units. Integrations with such rule sets should raise the limit until the follow-up change
-  lands.
+  lands. (It did: [ADR-0010](0010-shared-states-in-regexmap.md) brings these queries down to
+  under 50k work units.)
 - Not addressed here: the cause of the polynomial growth, that is, deduplicating active states
   per NFA state and leftmost-first priority (Pike VM style). The limits bound its effect.
   [ADR-0009](0009-leftmost-first-submatch-matching.md) removes the cause; the limits stay as a
