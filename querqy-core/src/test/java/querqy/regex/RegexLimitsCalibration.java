@@ -87,7 +87,7 @@ public class RegexLimitsCalibration {
         }
 
         System.out.println();
-        System.out.println("Adversarial rule ((a*)(a*)(a*)), single token of n x 'a'");
+        System.out.println("Adversarial rule (a*)(a*)(a*), single token of n x 'a'");
         System.out.println("n | work | peak active | ms | ns per work unit");
         final RegexMap<String> adversarial = new RegexMap<>(UNLIMITED);
         adversarial.put("(a*)(a*)(a*)", "x");
