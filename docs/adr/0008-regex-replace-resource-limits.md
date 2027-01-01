@@ -117,7 +117,7 @@ configurations must not be able to raise them. Search engine integrations do nee
   queries. The 5,000-rule calibration set stays below the limit at p99 but not for its longest
   (30-token) queries, which need up to 6.7M work units. Integrations with such rule sets should raise the limit until the follow-up change
   lands. (It did: [ADR-0010](0010-shared-states-in-regexmap.md) brings these queries down to
-  under 300k work units.)
+  under 50k work units.)
 - Not addressed here: the cause of the polynomial growth, that is, deduplicating active states
   per NFA state and leftmost-first priority (Pike VM style). The limits bound its effect.
   [ADR-0009](0009-leftmost-first-submatch-matching.md) removes the cause; the limits stay as a

@@ -53,27 +53,41 @@ public abstract class Symbol {
 
     static class CharClassSymbol extends Symbol {
         private final CharPredicate predicate;
+        private final String key;
 
-        CharClassSymbol(final CharPredicate predicate) {
+        /**
+         * @param predicate The characters that the symbol matches
+         * @param key Equal for two symbols if and only if they match the same characters
+         */
+        CharClassSymbol(final CharPredicate predicate, final String key) {
             this.predicate = predicate;
+            this.key = key;
         }
 
         boolean matches(final char c) {
             return predicate.matches(c);
         }
+
+        String getKey() {
+            return key;
+        }
     }
 
     final static CharPredicate ANY_CHAR_PREDICATE = c -> true;
 
+    private static final String ANY_CHAR_KEY = CharacterClass.rangesKey(
+            List.of(new CharacterClass.Range(Character.MIN_VALUE, Character.MAX_VALUE)));
+
     public static final class AnyCharSymbol extends CharClassSymbol {
         AnyCharSymbol() {
-            super(ANY_CHAR_PREDICATE);
+            super(ANY_CHAR_PREDICATE, ANY_CHAR_KEY);
         }
     }
 
     public static final class AnyDigitSymbol extends CharClassSymbol {
         AnyDigitSymbol () {
-            super(Character::isDigit);
+            // Unicode digits, not a range
+            super(Character::isDigit, "\\d");
         }
     }
 

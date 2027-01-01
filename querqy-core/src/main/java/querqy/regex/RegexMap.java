@@ -42,10 +42,12 @@ import java.util.Set;
  *     only reaches the patterns that can start with it.</li>
  *     <li>Patterns that start with the same literal characters share the states for these characters, like a trie,
  *     so that the input only reaches the patterns whose literal prefix it matches so far.</li>
- *     <li>A leading {@code .*}, {@code .+}, {@code (.*)} or {@code (.+)} is compiled once and shared by all patterns
- *     that start with it. The rest of each pattern is attached to the shared loop's exit state, again merging
- *     start states where possible. Without this, every such pattern would keep its own loop active at every
- *     position of the input.</li>
+ *     <li>A leading loop over one character class - such as {@code .*}, {@code [a-z]+}, {@code \d+}, or one of
+ *     these as the only content of a group, like {@code (.*)} - is compiled once and shared by all patterns that
+ *     start with it. Classes count as the same if they match the same characters, so {@code [a-zA-Z0-9]+} and
+ *     {@code [0-9A-Za-z]+} share a loop. The rest of each pattern is attached to the shared loop's exit state,
+ *     again merging start states where possible. Without this, every such pattern would keep its own loop active
+ *     at every position of the input.</li>
  * </ul>
  */
 public class RegexMap<T> {
@@ -260,8 +262,9 @@ public class RegexMap<T> {
     }
 
     /**
-     * A leading loop that patterns can share: {@code .*} or {@code .+}, possibly as the only content of a capture
-     * group without quantifier. Patterns share the loop if they have the same key, which includes the group number.
+     * A leading loop that patterns can share: {@code C*} or {@code C+} for a character class C (including {@code .}
+     * and {@code \d}), possibly as the only content of a capture group without quantifier. Patterns share the loop
+     * if they have the same key, which includes the characters of the class and the group number.
      *
      * @param key The key
      * @param symbol The loop symbol, including the group, if any
@@ -274,13 +277,13 @@ public class RegexMap<T> {
                 return null;
             }
             final Symbol first = ast.getFirst();
-            final String loopKey = anyCharLoopKey(first);
+            final String loopKey = classLoopKey(first);
             if (loopKey != null) {
                 return new SharedHead(loopKey, first, NFACompiler.estimateStates(List.of(first), Long.MAX_VALUE) + 1);
             }
             if (first instanceof Symbol.GroupSymbol group && group.getMinOccur() == 1 && group.getMaxOccur() == 1
                     && group.getChildren().size() == 1) {
-                final String innerKey = anyCharLoopKey(group.getChildren().getFirst());
+                final String innerKey = classLoopKey(group.getChildren().getFirst());
                 if (innerKey != null) {
                     return new SharedHead(group.getGroupIndex() + "(" + innerKey + ")", first,
                             NFACompiler.estimateStates(List.of(first), Long.MAX_VALUE) + 1);
@@ -289,11 +292,11 @@ public class RegexMap<T> {
             return null;
         }
 
-        private static String anyCharLoopKey(final Symbol symbol) {
-            if (symbol instanceof Symbol.AnyCharSymbol && symbol.getMaxOccur() == Integer.MAX_VALUE) {
+        private static String classLoopKey(final Symbol symbol) {
+            if (symbol instanceof Symbol.CharClassSymbol charClass && symbol.getMaxOccur() == Integer.MAX_VALUE) {
                 return switch (symbol.getMinOccur()) {
-                    case 0 -> ".*";
-                    case 1 -> ".+";
+                    case 0 -> charClass.getKey() + "*";
+                    case 1 -> charClass.getKey() + "+";
                     default -> null;
                 };
             }

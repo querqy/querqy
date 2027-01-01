@@ -32,13 +32,14 @@ import java.util.regex.Pattern;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Sharing states across patterns in a {@link RegexMap} - a leading {@code .*}, {@code .+}, {@code (.*)} or
- * {@code (.+)}, and literal prefixes - must not change any match.
+ * Sharing states across patterns in a {@link RegexMap} - a leading loop over a character class like {@code .*},
+ * {@code [a-z]+} or {@code (.*)}, and literal prefixes - must not change any match.
  */
 public class RegexMapSharingTest {
 
     private static final String[] HEADS = {"", ".*", ".+", "(.*)", "(.+)", "(.*)?", ".{2,}", "(.*)(.*)", "(.*a)",
-            "a", "ab", "ab ", "ba", "(.*) a", ".*ab", "(.*) ab"};
+            "a", "ab", "ab ", "ba", "(.*) a", ".*ab", "(.*) ab",
+            "[ab]+", "[ba]+", "[a-b]*", "([ab]+)", "\\d+", "(\\d*)", "[^a]*", "[a-c&&[^b]]+ ", "[ac]+ ab"};
     private static final String INPUT_ALPHABET = "abc1 ";
 
     @Test
@@ -130,6 +131,37 @@ public class RegexMapSharingTest {
 
         assertThat(values(map.getAll("bbb"))).containsExactlyInAnyOrder("optional", "any", "plus");
         assertThat(values(map.getAll("x"))).containsExactlyInAnyOrder("optional", "any", "plus");
+    }
+
+    @Test
+    public void testThatLeadingCharacterClassLoopsAreShared() {
+        final RegexMap<Integer> shared = new RegexMap<>();
+        final RegexMap<Integer> unshared = new RegexMap<>(RegexLimits.DEFAULTS, false);
+        for (int i = 0; i < 1_000; i++) {
+            for (final RegexMap<Integer> map : List.of(shared, unshared)) {
+                map.put("[a-z]+ " + word(i), i);
+                // written differently, same characters: shares the loop
+                map.put((i % 2 == 0 ? "[a-zA-Z0-9]+ " : "[0-9A-Za-z]+ ") + word(i + 1_000), 1_000 + i);
+                map.put("(\\d+) ?" + word(i + 2_000), 2_000 + i);
+            }
+        }
+        final String input = "Some words 42 and an item " + word(7) + " X1 " + word(1_003) + " 7" + word(2_005);
+
+        final MatchBudget sharedBudget = new MatchBudget(RegexLimits.DEFAULTS);
+        final MatchBudget unsharedBudget = new MatchBudget(RegexLimits.builder().maxActiveStates(Integer.MAX_VALUE)
+                .maxMatchWork(Long.MAX_VALUE).build());
+        assertThat(values(shared.getAll("item " + word(7), sharedBudget))).containsExactly(7);
+        assertThat(values(shared.getAll("X1 " + word(1_003)))).containsExactly(1_003);
+        assertThat(values(shared.getAll("7" + word(2_005)))).containsExactly(2_005);
+        assertThat(groupsByValue(shared.getAll("77 " + word(2_005))).get(2_005).get(1).match().toString())
+                .isEqualTo("77");
+
+        final MatchBudget sharedLong = new MatchBudget(RegexLimits.DEFAULTS);
+        shared.getAll(input, sharedLong);
+        unshared.getAll(input, unsharedBudget);
+        assertThat(unsharedBudget.getPeakActiveStates()).isGreaterThan(2_000);
+        assertThat(sharedLong.getPeakActiveStates()).isLessThan(50);
+        assertThat(sharedLong.getUsedWork()).isLessThan(unsharedBudget.getUsedWork() / 20);
     }
 
     @Test
