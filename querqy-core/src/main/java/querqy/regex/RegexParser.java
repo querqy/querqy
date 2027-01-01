@@ -92,7 +92,11 @@ public final class RegexParser {
         while (pos < input.length()) {
             final char c = input.charAt(pos);
 
-            if (c == '|' || c == ')') {
+            if (c == '|') {
+                // end of this alternative - at top level too
+                return symbols;
+            }
+            if (c == ')') {
                 if (!insideGroup) {
                     throw error("Unmatched ')'");
                 }

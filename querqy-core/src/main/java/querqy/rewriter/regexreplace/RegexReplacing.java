@@ -127,7 +127,8 @@ public class RegexReplacing {
 
     public void put(final String pattern, final String replacement) {
         final String replacementString = ignoreCase ? replacement.trim().toLowerCase() : replacement.trim();
-        regexMap.put("(" + pattern + ")", Replacement.build(replacementString, addCount++));
+        // Matching is anchored to token-aligned candidates (see findAllMatches), so group 0 is the whole match
+        regexMap.put(pattern, Replacement.build(replacementString, addCount++));
     }
 
     public Optional<ReplacementResult> replace(final CharSequence input) {
@@ -343,9 +344,7 @@ public class RegexReplacing {
 
     /**
      * A match found by {@link #findAllMatches(CharSequence, MatchBudget, LimitHits)}, indexed by its overall [start, end)
-     * span (the pattern's own outer wrapping group - raw group 1, before
-     * {@link #adjustGroupIndexes(Map)} is applied) so it can be located by position without
-     * re-matching.
+     * span (group 0) so it can be located by position without re-matching.
      */
     private record PositionedMatch(int start, int end, MatchResult<Replacement> matchResult) {}
 
@@ -359,7 +358,7 @@ public class RegexReplacing {
         final Set<MatchResult<Replacement>> all = findAllMatches(input, budget, limitHits);
         final List<PositionedMatch> positioned = new ArrayList<>(all.size());
         for (final MatchResult<Replacement> matchResult : all) {
-            final GroupMatch whole = matchResult.groups().get(1);
+            final GroupMatch whole = matchResult.groups().get(0);
             final int start = whole.position();
             positioned.add(new PositionedMatch(start, start + whole.match().length(), matchResult));
         }
@@ -417,14 +416,6 @@ public class RegexReplacing {
         return i;
     }
 
-    static Map<Integer, GroupMatch> adjustGroupIndexes(final Map<Integer, GroupMatch> groups) {
-        final Map<Integer, GroupMatch> result = new HashMap<>();
-        for (final Map.Entry<Integer, GroupMatch> entry: groups.entrySet()) {
-            result.put(entry.getKey() - 1, entry.getValue());
-        }
-        return result;
-    }
-
     protected ReplacementResult applyReplacement(final MatchResult<Replacement> matchResult, final CharSequence input) {
         return applyReplacement(matchResult, input, 0, 0,
                 computeSortedMatches(input, MatchBudget.unlimited(), new LimitHits(actionLogs)), actionLogs);
@@ -434,7 +425,7 @@ public class RegexReplacing {
                                                final int depth, final int originOffset,
                                                final List<PositionedMatch> sortedMatches,
                                                final List<ActionLog> actionLogs) {
-        final Map<Integer, GroupMatch> groups = adjustGroupIndexes(matchResult.groups());
+        final Map<Integer, GroupMatch> groups = matchResult.groups();
         final String replacement = matchResult.value().apply(groups);
         final GroupMatch groupMatch = groups.get(0);
         final String match = groupMatch.match().toString();
