@@ -57,7 +57,7 @@ public class RegexLimitsCalibration {
                 + " | max peak active | p99 ms | max ms");
         for (final String head : new String[] {".*", "(.*) "})
         for (final int ruleCount : new int[] {100, 1_000, 5_000}) {
-            // -Dshare=false measures without sharing leading loops
+            // -Dshare=false measures without sharing leading loops and literal prefixes
             final RegexMap<String> map = new RegexMap<>(UNLIMITED,
                     Boolean.parseBoolean(System.getProperty("share", "true")));
             final List<String> rules = rules(ruleCount, head, random);

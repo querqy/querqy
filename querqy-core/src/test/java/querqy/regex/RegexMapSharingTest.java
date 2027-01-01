@@ -32,12 +32,13 @@ import java.util.regex.Pattern;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /**
- * Sharing a leading {@code .*}, {@code .+}, {@code (.*)} or {@code (.+)} across patterns in a {@link RegexMap} must
- * not change any match.
+ * Sharing states across patterns in a {@link RegexMap} - a leading {@code .*}, {@code .+}, {@code (.*)} or
+ * {@code (.+)}, and literal prefixes - must not change any match.
  */
-public class RegexMapSharedHeadTest {
+public class RegexMapSharingTest {
 
-    private static final String[] HEADS = {"", ".*", ".+", "(.*)", "(.+)", "(.*)?", ".{2,}", "(.*)(.*)", "(.*a)"};
+    private static final String[] HEADS = {"", ".*", ".+", "(.*)", "(.+)", "(.*)?", ".{2,}", "(.*)(.*)", "(.*a)",
+            "a", "ab", "ab ", "ba", "(.*) a", ".*ab", "(.*) ab"};
     private static final String INPUT_ALPHABET = "abc1 ";
 
     @Test
@@ -132,6 +133,44 @@ public class RegexMapSharedHeadTest {
     }
 
     @Test
+    public void testThatLiteralPrefixesAreShared() {
+        final RegexMap<Integer> shared = new RegexMap<>();
+        final RegexMap<Integer> unshared = new RegexMap<>(RegexLimits.DEFAULTS, false);
+        for (int i = 0; i < 1_000; i++) {
+            shared.put("(.*) pixel" + i, i);
+            unshared.put("(.*) pixel" + i, i);
+            shared.put("pixel" + i + " ?(pro|max)?", -i);
+            unshared.put("pixel" + i + " ?(pro|max)?", -i);
+        }
+        final String input = "new pixel 7 pixel42";
+
+        final MatchBudget sharedBudget = new MatchBudget(RegexLimits.DEFAULTS);
+        final MatchBudget unsharedBudget = new MatchBudget(RegexLimits.builder().maxMatchWork(Long.MAX_VALUE)
+                .build());
+        assertThat(values(shared.getAll(input, sharedBudget))).containsExactly(42);
+        assertThat(values(unshared.getAll(input, unsharedBudget))).containsExactly(42);
+
+        assertThat(unsharedBudget.getPeakActiveStates()).isGreaterThan(1_000);
+        assertThat(sharedBudget.getPeakActiveStates()).isLessThan(50);
+    }
+
+    @Test
+    public void testThatPatternsEndingInsideASharedPrefixMatch() {
+        final RegexMap<String> map = new RegexMap<>();
+        map.put("ab", "ab");
+        map.put("abc", "abc");
+        map.put("ab+c", "ab+c");
+        map.put("abcd?", "abcd?");
+        map.put("a(b)c", "a(b)c");
+
+        assertThat(values(map.getAll("ab"))).containsExactlyInAnyOrder("ab");
+        assertThat(values(map.getAll("abc"))).containsExactlyInAnyOrder("abc", "ab+c", "abcd?", "a(b)c");
+        assertThat(values(map.getAll("abbc"))).containsExactlyInAnyOrder("ab+c");
+        assertThat(values(map.getAll("abcd"))).containsExactlyInAnyOrder("abcd?");
+        assertThat(groupsByValue(map.getAll("abc")).get("a(b)c").get(1).position()).isEqualTo(1);
+    }
+
+    @Test
     public void testThatTheSharedLoopIsCountedOnce() {
         final RegexMap<String> shared = new RegexMap<>();
         final RegexMap<String> unshared = new RegexMap<>(RegexLimits.DEFAULTS, false);
@@ -193,6 +232,7 @@ public class RegexMapSharedHeadTest {
     }
 
     private static List<String> randomPatterns(final Random random, final int count) {
+        // Heads with literals make patterns share literal prefixes, often several characters long
         final List<String> patterns = new ArrayList<>(count);
         for (int k = 0; k < count; k++) {
             final String head = HEADS[random.nextInt(HEADS.length)];

@@ -19,7 +19,10 @@ package querqy.regex;
 
 
 import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.Deque;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -37,6 +40,8 @@ import java.util.Set;
  * <ul>
  *     <li>The start states of patterns are merged into one start state where possible, so that an input character
  *     only reaches the patterns that can start with it.</li>
+ *     <li>Patterns that start with the same literal characters share the states for these characters, like a trie,
+ *     so that the input only reaches the patterns whose literal prefix it matches so far.</li>
  *     <li>A leading {@code .*}, {@code .+}, {@code (.*)} or {@code (.+)} is compiled once and shared by all patterns
  *     that start with it. The rest of each pattern is attached to the shared loop's exit state, again merging
  *     start states where possible. Without this, every such pattern would keep its own loop active at every
@@ -52,9 +57,11 @@ public class RegexMap<T> {
     private long totalStates = 0L;
     private int ruleCount = 0;
 
-    private final boolean shareLeadingLoops;
+    private final boolean shareStates;
     // exit states of the shared leading loops, by key (see SharedHead)
     private final Map<String, NFAState<T>> sharedHeadExits = new HashMap<>();
+    // the trie nodes that follow a state, by character (see mergeInto)
+    private final Map<NFAState<T>, Map<Character, NFAState<T>>> trieChildren = new IdentityHashMap<>();
 
     public RegexMap() {
         this(RegexLimits.DEFAULTS);
@@ -66,12 +73,12 @@ public class RegexMap<T> {
 
     /**
      * @param limits The limits
-     * @param shareLeadingLoops Whether to share a leading .* etc. across patterns. Only for tests, which compare
-     *                          matching with and without sharing.
+     * @param shareStates Whether to share leading loops and literal prefixes across patterns. Only for tests and
+     *                    calibration, which compare matching with and without sharing.
      */
-    RegexMap(final RegexLimits limits, final boolean shareLeadingLoops) {
+    RegexMap(final RegexLimits limits, final boolean shareStates) {
         this.limits = Objects.requireNonNull(limits, "limits must not be null");
-        this.shareLeadingLoops = shareLeadingLoops;
+        this.shareStates = shareStates;
     }
 
     /**
@@ -92,7 +99,7 @@ public class RegexMap<T> {
         final List<Symbol> ast = parser.parse(patternString);
         final long patternStates = checkedEstimate(ast, patternString);
 
-        final SharedHead head = shareLeadingLoops ? SharedHead.of(ast) : null;
+        final SharedHead head = shareStates ? SharedHead.of(ast) : null;
         final List<Symbol> remainder;
         final long newStates;
         if (head != null) {
@@ -129,9 +136,7 @@ public class RegexMap<T> {
             entry = new RegexEntry<>(value, parser.getGroupCount(), ruleCount++,
                     nfaFragment.start.groupStarts.stream().map(NFAState.GroupStart::group).toList(),
                     nfaFragment.start.groupEnds.stream().map(NFAState.GroupEnd::group).toList());
-            prefixlessStart.epsilonTransitions.addAll(nfaFragment.start.epsilonTransitions);
-            nfaFragment.start.charTransitions.forEach(prefixlessStart::addCharTransitions);
-            nfaFragment.start.charClassTransitions.forEach(prefixlessStart::addCharClassTransition);
+            mergeInto(prefixlessStart, nfaFragment.start, nfaFragment.accepts);
         } else {
             entry = new RegexEntry<>(value, parser.getGroupCount(), ruleCount++);
             prefixlessStart.addEpsilon(nfaFragment.start);
@@ -164,12 +169,94 @@ public class RegexMap<T> {
         // either: the exit state is reached after non-empty input, where the pattern must still match.
         if (start.groupStarts.isEmpty() && start.groupEnds.isEmpty() && !remainder.accepts.contains(start)
                 && isMergeable(start)) {
-            exit.epsilonTransitions.addAll(start.epsilonTransitions);
-            start.charTransitions.forEach(exit::addCharTransitions);
-            start.charClassTransitions.forEach(exit::addCharClassTransition);
+            mergeInto(exit, start, remainder.accepts);
         } else {
             exit.addEpsilon(start);
         }
+    }
+
+    /**
+     * Adds the transitions of a pattern's start state (source) to a state that patterns share (target), so that
+     * the target also does what the source did.
+     * <p>
+     * A literal transition to a single state that has no group markers and doesn't accept is added through a trie
+     * node instead: a state without markers that the target reaches by that character, shared by all patterns that
+     * continue with that character, which then takes the transitions of that state in the same way. Threads reach a
+     * trie node only from its parent, so all threads in a trie share their captures. As each pattern contributes at
+     * most one state to a trie node, and in its own order, priorities within a pattern stay the same.
+     * </p>
+     * <p>
+     * Only transitions are copied. If other states lead to a merged state, they still do, and the merged state
+     * keeps working for them.
+     * </p>
+     *
+     * @param target The shared state
+     * @param source The pattern's start state
+     * @param accepts The pattern's accepting states
+     */
+    private void mergeInto(final NFAState<T> target, final NFAState<T> source, final Set<NFAState<T>> accepts) {
+        // iterative, as literal prefixes can be long
+        final Deque<NFAState<T>[]> work = new ArrayDeque<>();
+        work.add(pair(target, source));
+        while (!work.isEmpty()) {
+            final NFAState<T>[] next = work.poll();
+            final NFAState<T> to = next[0];
+            final NFAState<T> from = next[1];
+
+            to.epsilonTransitions.addAll(from.epsilonTransitions);
+            from.charTransitions.forEach((c, targets) -> {
+                final NFAState<T> shareable = shareStates && targets.size() == 1
+                        ? shareableState(targets.iterator().next(), accepts) : null;
+                if (shareable != null) {
+                    work.add(pair(trieChild(to, c), shareable));
+                } else {
+                    to.addCharTransitions(c, targets);
+                }
+            });
+            from.charClassTransitions.forEach(to::addCharClassTransition);
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <T> NFAState<T>[] pair(final NFAState<T> target, final NFAState<T> source) {
+        return new NFAState[] {target, source};
+    }
+
+    private NFAState<T> trieChild(final NFAState<T> parent, final char c) {
+        final Map<Character, NFAState<T>> children = trieChildren.computeIfAbsent(parent, k -> new HashMap<>());
+        NFAState<T> child = children.get(c);
+        if (child == null) {
+            child = new NFAState<>();
+            children.put(c, child);
+            parent.addCharTransition(c, child);
+        }
+        return child;
+    }
+
+    /**
+     * @return The state that a trie node can stand for when it is reached instead of the given state: the state
+     * itself, or - skipping states that only lead on to a single other state - a state further on. Null if the
+     * state has group markers or accepts.
+     */
+    private static <T> NFAState<T> shareableState(final NFAState<T> state, final Set<NFAState<T>> accepts) {
+        if (!isPlain(state, accepts)) {
+            return null;
+        }
+        final Set<NFAState<T>> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        NFAState<T> current = state;
+        while (current.charTransitions.isEmpty() && current.charClassTransitions.isEmpty()
+                && current.epsilonTransitions.size() == 1 && seen.add(current)) {
+            final NFAState<T> next = current.epsilonTransitions.iterator().next();
+            if (!isPlain(next, accepts)) {
+                break;
+            }
+            current = next;
+        }
+        return current;
+    }
+
+    private static <T> boolean isPlain(final NFAState<T> state, final Set<NFAState<T>> accepts) {
+        return state.groupStarts.isEmpty() && state.groupEnds.isEmpty() && !accepts.contains(state);
     }
 
     /**
