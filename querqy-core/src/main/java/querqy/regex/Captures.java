@@ -18,6 +18,7 @@
 package querqy.regex;
 
 import java.util.Arrays;
+import java.util.function.IntUnaryOperator;
 
 /**
  * Immutable capture positions of a matcher thread: a start and an end position per group. Setting a position
@@ -57,6 +58,37 @@ final class Captures {
      */
     int end(final int group) {
         return get(2 * group + 1);
+    }
+
+    /**
+     * @param group The group
+     * @param other Provides the start position of the group if it isn't set here, given the group
+     * @return The start position of the group, or the one provided by other if not set
+     */
+    int startOrElse(final int group, final IntUnaryOperator other) {
+        return getOrElse(2 * group, group, other);
+    }
+
+    /**
+     * @param group The group
+     * @param other Provides the end position of the group if it isn't set here, given the group
+     * @return The end position of the group, or the one provided by other if not set
+     */
+    int endOrElse(final int group, final IntUnaryOperator other) {
+        return getOrElse(2 * group + 1, group, other);
+    }
+
+    /**
+     * @param position A position returned by this class
+     * @return true iff the position is set
+     */
+    static boolean isSet(final int position) {
+        return position != UNSET;
+    }
+
+    private int getOrElse(final int slot, final int group, final IntUnaryOperator other) {
+        final int position = get(slot);
+        return position != UNSET ? position : other.applyAsInt(group);
     }
 
     private int get(final int slot) {

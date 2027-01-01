@@ -32,6 +32,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.IntFunction;
+import java.util.function.IntUnaryOperator;
 
 /**
  * Matches an input against an NFA, simulating all paths through the NFA in lockstep (a Pike VM).
@@ -145,19 +146,21 @@ public class NFAMatcher<T> {
 
         // The markers of the pattern's own start state, if it was merged into the shared start state, come first:
         // any marker that the thread recorded later takes precedence.
-        Captures captures = Captures.EMPTY;
+        Captures initial = Captures.EMPTY;
         for (final int g : entry.initialGroupStarts()) {
-            captures = captures.withStart(g, offset);
+            initial = initial.withStart(g, offset);
         }
         for (final int g : entry.initialGroupEnds()) {
-            captures = captures.withEnd(g, offset);
+            initial = initial.withEnd(g, offset);
         }
+        final IntUnaryOperator initialStart = initial::start;
+        final IntUnaryOperator initialEnd = initial::end;
 
         final int groupCount = entry.groupCount();
         for (int g = 1; g <= groupCount; g++) {
-            final int s = threadCaptures.start(g) >= 0 ? threadCaptures.start(g) : captures.start(g);
-            final int e = threadCaptures.end(g) >= 0 ? threadCaptures.end(g) : captures.end(g);
-            if (s >= 0 && e >= 0 && s <= e) {
+            final int s = threadCaptures.startOrElse(g, initialStart);
+            final int e = threadCaptures.endOrElse(g, initialEnd);
+            if (Captures.isSet(s) && Captures.isSet(e) && s <= e) {
                 result.put(g, new GroupMatch(input.subSequence(s, e), s));
             }
         }
