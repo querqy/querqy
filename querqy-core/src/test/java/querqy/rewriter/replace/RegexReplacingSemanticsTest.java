@@ -81,6 +81,47 @@ public class RegexReplacingSemanticsTest {
         assertReplacement(replacing, "abc", "a-c");
     }
 
+    @Test
+    public void testThatCapturesAreGreedyLeftmostFirst() {
+        final RegexReplacing replacing = new RegexReplacing(true, null);
+        replacing.put("(a*)(a+)", "${1}-${2}");
+        replacing.put("x(y|yz)(z?)", "${1}-${2}");
+        replacing.put("(\\d+)(\\d)(gb)?", "${1}/${2}/${3}");
+
+        assertReplacement(replacing, "aaa", "aa-a");
+        assertReplacement(replacing, "xyz", "y-z");
+        assertReplacement(replacing, "1234gb", "123/4/gb");
+        assertReplacement(replacing, "1234", "123/4/");
+    }
+
+    @Test
+    public void testThatTheLaterRuleWinsWhenRulesMatchTheSameSpan() {
+        final RegexReplacing replacing = new RegexReplacing(true, null);
+        replacing.put("(a+)b", "first ${1}");
+        replacing.put("a(a*)b", "second ${1}");
+
+        assertReplacement(replacing, "x aab y", "x second a y");
+
+        final RegexReplacing reversed = new RegexReplacing(true, null);
+        reversed.put("a(a*)b", "second ${1}");
+        reversed.put("(a+)b", "first ${1}");
+
+        assertReplacement(reversed, "x aab y", "x first aa y");
+    }
+
+    @Test
+    public void testThatRulesSharingAStartKeepTheirOwnCaptures() {
+        final RegexReplacing replacing = new RegexReplacing(true, null);
+        replacing.put("(a)b", "1:${1}");
+        replacing.put("ac(d)?", "2:${1}");
+        replacing.put("(a)(e)", "3:${1}${2}");
+
+        assertReplacement(replacing, "ab", "1:a");
+        assertReplacement(replacing, "ac", "2:");
+        assertReplacement(replacing, "acd", "2:d");
+        assertReplacement(replacing, "ae", "3:ae");
+    }
+
     private static void assertReplacement(final RegexReplacing replacing, final String input, final String expected) {
         assertThat(replacing.replace(input).map(RegexReplacing.ReplacementResult::replacement)).contains(expected);
     }

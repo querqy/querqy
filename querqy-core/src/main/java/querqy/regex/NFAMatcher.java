@@ -59,21 +59,50 @@ public class NFAMatcher<T> {
     private record NFAThread<T>(NFAState<T> state, Captures captures) {}
 
     /**
+     * An entry of the depth-first search in {@link #addThread}: either a state to enter, or - for an accepting state
+     * whose outgoing transitions have all been explored - the acceptance of that state.
+     */
+    private record StackEntry<T>(NFAState<T> state, Captures captures, boolean acceptance) {}
+
+    /**
+     * The threads at one input position, in priority order.
+     *
+     * @param threads The threads, used to consume the next input character
+     * @param accepting The threads in accepting states, in priority order, used to collect the matches
+     */
+    private record ThreadList<T>(List<NFAThread<T>> threads, List<NFAThread<T>> accepting,
+                                 Set<NFAState<T>> visited) {
+
+        ThreadList() {
+            this(new ArrayList<>(), new ArrayList<>(), Collections.newSetFromMap(new IdentityHashMap<>()));
+        }
+    }
+
+    /**
      * Adds a thread for the given state, and for all states reachable from it via epsilon transitions, to the
      * list, in priority order (depth-first, in transition order). States that are already in the list (visited)
      * are skipped. Group markers are applied when a state is entered.
+     * <p>
+     * Accepting a match in a state means that the pattern ends there, which is the path of lowest priority out of
+     * that state: a greedy quantifier at the end of a pattern prefers to continue. So the acceptance of a state is
+     * recorded after everything reachable from it via epsilon transitions (post-order).
+     * </p>
      */
-    private void addThread(final List<NFAThread<T>> list, final Set<NFAState<T>> visited, final NFAState<T> state,
-                           final Captures captures, final int position, final MatchBudget budget) {
+    private void addThread(final ThreadList<T> list, final NFAState<T> state, final Captures captures,
+                           final int position, final MatchBudget budget) {
 
-        final Deque<NFAThread<T>> stack = new ArrayDeque<>();
-        stack.push(new NFAThread<>(state, captures));
+        final Deque<StackEntry<T>> stack = new ArrayDeque<>();
+        stack.push(new StackEntry<>(state, captures, false));
 
         while (!stack.isEmpty()) {
-            final NFAThread<T> entry = stack.pop();
-            budget.charge();
+            final StackEntry<T> entry = stack.pop();
             final NFAState<T> s = entry.state();
-            if (!visited.add(s)) {
+            if (entry.acceptance()) {
+                list.accepting().add(new NFAThread<>(s, entry.captures()));
+                continue;
+            }
+            budget.charge();
+            if (!list.visited().add(s)) {
                 continue;
             }
 
@@ -85,32 +114,49 @@ public class NFAMatcher<T> {
                 caps = caps.withEnd(ge.group(), position);
             }
 
-            list.add(new NFAThread<>(s, caps));
-            budget.checkActiveStates(list.size());
+            list.threads().add(new NFAThread<>(s, caps));
+            budget.checkActiveStates(list.threads().size());
+
+            if (!s.accepting.isEmpty()) {
+                // popped after all successors have been explored
+                stack.push(new StackEntry<>(s, caps, true));
+            }
 
             // push in reverse order so that the first transition is explored first
             final int size = s.epsilonTransitions.size();
             if (size == 1) {
-                stack.push(new NFAThread<>(s.epsilonTransitions.iterator().next(), caps));
+                stack.push(new StackEntry<>(s.epsilonTransitions.iterator().next(), caps, false));
             } else if (size > 1) {
                 final List<NFAState<T>> targets = new ArrayList<>(s.epsilonTransitions);
                 for (int i = size - 1; i >= 0; i--) {
-                    stack.push(new NFAThread<>(targets.get(i), caps));
+                    stack.push(new StackEntry<>(targets.get(i), caps, false));
                 }
             }
         }
     }
 
-    private static Map<Integer, GroupMatch> materializeGroups(final Captures captures, final int groupCount,
-                                                              final CharSequence input, final CharSequence group0) {
+    private static Map<Integer, GroupMatch> materializeGroups(final Captures threadCaptures, final RegexEntry<?> entry,
+                                                              final int offset, final CharSequence input,
+                                                              final CharSequence group0) {
         final Map<Integer, GroupMatch> result = new HashMap<>();
 
         // group 0 = whole match
         result.put(0, new GroupMatch(group0, 0));
 
+        // The markers of the pattern's own start state, if it was merged into the shared start state, come first:
+        // any marker that the thread recorded later takes precedence.
+        Captures captures = Captures.EMPTY;
+        for (final int g : entry.initialGroupStarts()) {
+            captures = captures.withStart(g, offset);
+        }
+        for (final int g : entry.initialGroupEnds()) {
+            captures = captures.withEnd(g, offset);
+        }
+
+        final int groupCount = entry.groupCount();
         for (int g = 1; g <= groupCount; g++) {
-            final int s = captures.start(g);
-            final int e = captures.end(g);
+            final int s = threadCaptures.start(g) >= 0 ? threadCaptures.start(g) : captures.start(g);
+            final int e = threadCaptures.end(g) >= 0 ? threadCaptures.end(g) : captures.end(g);
             if (s >= 0 && e >= 0 && s <= e) {
                 result.put(g, new GroupMatch(input.subSequence(s, e), s));
             }
@@ -164,35 +210,34 @@ public class NFAMatcher<T> {
 
         final List<Set<MatchResult<T>>> results = new ArrayList<>(ends.length);
 
-        List<NFAThread<T>> current = new ArrayList<>();
-        addThread(current, newVisitedSet(), start, Captures.EMPTY, offset, budget);
+        ThreadList<T> current = new ThreadList<>();
+        addThread(current, start, Captures.EMPTY, offset, budget);
 
         int pos = offset;
         for (final int end : ends) {
 
             for (; pos < end; pos++) {
                 final char c = input.charAt(pos);
-                final List<NFAThread<T>> next = new ArrayList<>();
-                final Set<NFAState<T>> visited = newVisitedSet();
+                final ThreadList<T> next = new ThreadList<>();
 
-                for (final NFAThread<T> thread : current) {
+                for (final NFAThread<T> thread : current.threads()) {
                     final NFAState<T> s = thread.state();
 
                     final Set<NFAState<T>> literalTargets = s.charTransitions.get(c);
                     if (literalTargets != null) {
                         for (final NFAState<T> target : literalTargets) {
-                            addThread(next, visited, target, thread.captures(), pos + 1, budget);
+                            addThread(next, target, thread.captures(), pos + 1, budget);
                         }
                     }
 
                     for (final CharClassTransition<T> t : s.charClassTransitions) {
                         if (t.predicate().matches(c)) {
-                            addThread(next, visited, t.target(), thread.captures(), pos + 1, budget);
+                            addThread(next, t.target(), thread.captures(), pos + 1, budget);
                         }
                     }
                 }
 
-                if (next.isEmpty()) {
+                if (next.threads().isEmpty()) {
                     // No thread is left: neither this nor any longer prefix can match
                     while (results.size() < ends.length) {
                         results.add(new HashSet<>());
@@ -203,16 +248,18 @@ public class NFAMatcher<T> {
                 current = next;
             }
 
-            results.add(collectMatches(current, input, end, group0));
+            results.add(collectMatches(current.accepting(), input, offset, end, group0));
         }
 
         return results;
     }
 
     /**
-     * Collects the matches of the accepting threads: for each pattern, the highest-priority thread wins.
+     * Collects the matches of the accepting threads (in priority order): for each pattern, the highest-priority
+     * thread wins.
      */
     private Set<MatchResult<T>> collectMatches(final List<NFAThread<T>> threads, final CharSequence input,
+                                               final int offset,
                                                final int end, final IntFunction<CharSequence> group0) {
         final Set<MatchResult<T>> matches = new HashSet<>();
         Set<Integer> matchedRules = null;
@@ -225,15 +272,11 @@ public class NFAMatcher<T> {
                 }
                 if (matchedRules.add(entry.ruleId())) {
                     matches.add(new MatchResult<>(entry.value(), materializeGroups(thread.captures(),
-                            entry.groupCount(), input, whole)));
+                            entry, offset, input, whole)));
                 }
             }
         }
         return matches;
-    }
-
-    private static <T> Set<NFAState<T>> newVisitedSet() {
-        return Collections.newSetFromMap(new IdentityHashMap<>());
     }
 
 }

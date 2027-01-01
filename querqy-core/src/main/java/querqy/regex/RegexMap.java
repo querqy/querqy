@@ -71,20 +71,25 @@ public class RegexMap<T> {
         final NFACompiler<T> compiler = new NFACompiler<>();
         final NFAFragment<T> nfaFragment = compiler.compileSequence(ast);
 
+        final RegexEntry<T> entry;
         if (isMergeable(nfaFragment.start)) {
             // Note: if the fragment's start state is also an accepting state (the pattern matches the empty
             // string), its accepting entry stays with the merged-away start state, so the pattern never matches
             // the empty input. This is known and accepted: no caller matches empty input.
-            nfaFragment.start.groupStarts.forEach(prefixlessStart::addGroupStart);
-            nfaFragment.start.groupEnds.forEach(prefixlessStart::addGroupEnd);
+
+            // The start state's group markers belong to this pattern only, so they can't move to the shared start
+            // state. The matcher applies them from the entry instead.
+            entry = new RegexEntry<>(value, parser.getGroupCount(), ruleCount++,
+                    nfaFragment.start.groupStarts.stream().map(NFAState.GroupStart::group).toList(),
+                    nfaFragment.start.groupEnds.stream().map(NFAState.GroupEnd::group).toList());
             prefixlessStart.epsilonTransitions.addAll(nfaFragment.start.epsilonTransitions);
             nfaFragment.start.charTransitions.forEach(prefixlessStart::addCharTransitions);
             nfaFragment.start.charClassTransitions.forEach(prefixlessStart::addCharClassTransition);
         } else {
+            entry = new RegexEntry<>(value, parser.getGroupCount(), ruleCount++);
             prefixlessStart.addEpsilon(nfaFragment.start);
         }
 
-        final RegexEntry<T> entry = new RegexEntry<>(value, parser.getGroupCount(), ruleCount++);
         for (final NFAState<T> as : nfaFragment.accepts) {
             as.accepting.add(entry);
         }
